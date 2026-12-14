@@ -181,7 +181,7 @@ async fn wrong_password_is_refused() {
             layout: DesktopLayout::for_window(u32::from(WIDTH), u32::from(HEIGHT), 1.0),
             accepted_certificate: Some(server.fingerprint.clone()),
             clipboard: false,
-            rdpdr: None,
+            shared_folder: None,
         },
         || {},
     )
@@ -233,4 +233,29 @@ async fn agent_reads_and_writes_the_remote_clipboard() {
         .unwrap()
         .unwrap();
     assert_eq!(hub.read().await.as_deref(), Ok("from the remote"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_folder_is_offered_without_breaking_the_connection() {
+    let server = start_server();
+    let folder = tempfile::tempdir().unwrap();
+    let session = Session::start(
+        &tokio::runtime::Handle::current(),
+        SessionConfig {
+            profile: common::profile(&server),
+            password: "secret".into(),
+            layout: DesktopLayout::for_window(u32::from(WIDTH), u32::from(HEIGHT), 1.0),
+            accepted_certificate: Some(server.fingerprint.clone()),
+            clipboard: false,
+            shared_folder: Some(folder.path().to_owned()),
+        },
+        || {},
+    )
+    .0;
+    assert_eq!(session.shared_folder.as_deref(), Some(folder.path()));
+    wait_for("the connection", || {
+        assert!(!session.status().is_finished(), "{:?}", session.status());
+        session.status().is_connected()
+    })
+    .await;
 }

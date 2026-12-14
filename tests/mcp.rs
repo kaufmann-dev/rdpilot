@@ -407,7 +407,12 @@ async fn powershell_runs_through_the_run_dialog_and_the_clipboard() {
     // The test server plays Windows: Win+R opens a dialog (the screen changes), and after Enter
     // "PowerShell" reads the script from the clipboard and answers on the clipboard.
     let (keys_sender, keys) = std::sync::mpsc::channel::<Input>();
-    fixture.server.input_tap.lock().unwrap().replace(keys_sender);
+    fixture
+        .server
+        .input_tap
+        .lock()
+        .unwrap()
+        .replace(keys_sender);
     let windows = std::thread::spawn(move || {
         let mut typed = Vec::new();
         let mut dialog_open = false;

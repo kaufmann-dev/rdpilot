@@ -36,7 +36,8 @@ pub struct SessionConfig {
     /// Redirect the clipboard. Must then be called on the UI thread, which owns the system
     /// clipboard.
     pub clipboard: bool,
-    pub rdpdr: Option<Box<dyn ironrdp_rdpdr::RdpdrBackendFactory + Send>>,
+    /// Local folder shown to the remote computer as `\\tsclient\rdpilot`.
+    pub shared_folder: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +111,8 @@ pub struct Session {
     pub framebuffer: SharedFramebuffer,
     /// The remote clipboard, when clipboard redirection is on.
     pub clipboard: Option<Arc<ClipboardHub>>,
+    /// The folder offered to the remote computer.
+    pub shared_folder: Option<std::path::PathBuf>,
     state: Arc<Mutex<SessionState>>,
     input: RdpInputSender,
 }
@@ -128,7 +131,21 @@ impl Session {
         let profile = config.profile.clone();
         let endpoint = profile.endpoint();
 
-        let built = build_config(&config, Arc::clone(&seen_certificate));
+        let mut shared_folder = config.shared_folder.clone();
+        let rdpdr =
+            shared_folder
+                .as_deref()
+                .and_then(|folder| match crate::drive::factory(folder) {
+                    Ok(factory) => Some(factory),
+                    Err(error) => {
+                        warn!(%error, "the shared folder is not available");
+                        None
+                    }
+                });
+        if rdpdr.is_none() {
+            shared_folder = None;
+        }
+        let built = build_config(&config, rdpdr.is_some(), Arc::clone(&seen_certificate));
         let (output_sender, mut output) = output_channel(OUTPUT_QUEUE);
         let mut hub = None;
         let mut native = None;
@@ -145,7 +162,7 @@ impl Session {
                     native = system;
                     hub = Some(clipboard);
                 }
-                if let Some(factory) = config.rdpdr {
+                if let Some(factory) = rdpdr {
                     client = client.with_rdpdr_backend_factory(factory);
                 }
                 (client.input_sender(), Some(client))
@@ -160,6 +177,7 @@ impl Session {
             profile,
             framebuffer: framebuffer.clone(),
             clipboard: hub,
+            shared_folder,
             state: Arc::clone(&state),
             input,
         });
@@ -307,6 +325,7 @@ fn platform() -> MajorPlatformType {
 
 fn build_config(
     config: &SessionConfig,
+    rdpdr: bool,
     seen_certificate: Arc<Mutex<Option<String>>>,
 ) -> anyhow::Result<ironrdp_client::config::Config> {
     let profile = &config.profile;
@@ -366,7 +385,7 @@ fn build_config(
             .with_credssp(false)
             .with_autologon(true),
     };
-    if config.rdpdr.is_some() {
+    if rdpdr {
         builder = builder.with_rdpdr(true);
     }
     builder.build()

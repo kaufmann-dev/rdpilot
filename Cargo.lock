@@ -2968,6 +2968,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironrdp-rdpdr-native"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "44f622521acb5782e773b5bd1b387b6d15cd632a62c06f2d90da1c3c118e581e"
+dependencies = [
+ "ironrdp-core",
+ "ironrdp-pdu",
+ "ironrdp-rdpdr",
+ "ironrdp-svc",
+ "nix",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "ironrdp-rdpeai"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5057,6 +5072,7 @@ dependencies = [
  "ironrdp-graphics",
  "ironrdp-pdu",
  "ironrdp-rdpdr",
+ "ironrdp-rdpdr-native",
  "ironrdp-server",
  "ironrdp-tls",
  "keyring",

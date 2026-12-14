@@ -650,6 +650,14 @@ impl Agent {
                 profile.keyboard_layout
             )
         };
+        let folder = match &session.shared_folder {
+            Some(folder) => format!(
+                "Shared folder: {} on this computer is {} on the remote computer, if the server allows drive redirection.",
+                folder.display(),
+                crate::drive::REMOTE_PATH
+            ),
+            None => "Shared folder: off.".to_owned(),
+        };
         let clipboard = match &session.clipboard {
             Some(clipboard) if clipboard.is_ready() => "ready",
             Some(_) => "not available (the server may block clipboard redirection)",
@@ -658,7 +666,8 @@ impl Agent {
         format!(
             "Connection \"{}\" to {} as {user}: {:?}.\n\
              Remote desktop {}×{} pixels; screenshots are {}×{} and all coordinates refer to screenshot pixels.\n\
-             Agent control: {}. Clipboard: {clipboard}. Remote keyboard layout: {layout}.",
+             Agent control: {}. Clipboard: {clipboard}. Remote keyboard layout: {layout}.\n\
+             {folder}",
             profile.display_name(),
             profile.endpoint(),
             session.status(),

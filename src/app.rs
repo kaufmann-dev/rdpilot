@@ -14,6 +14,7 @@ use crate::agent::Agent;
 use crate::clipboard::NativeClipboard;
 use crate::control::{self, endpoint::Endpoint};
 use crate::display::{DesktopLayout, ResizeDebouncer, snap_to_pixel};
+use crate::drive;
 use crate::input::{self, HeldKeys, MouseButton, WheelAccumulator};
 use crate::keymap::{Combination, Layout};
 use crate::profile::{Profile, Security, Store, format_fingerprint};
@@ -240,6 +241,17 @@ impl App {
         let size = ctx.content_rect().size() * ppp;
         let layout = DesktopLayout::for_window(size.x.round() as u32, size.y.round() as u32, ppp);
         let repaint_ctx = ctx.clone();
+        let shared_folder = if profile.share_folder {
+            match drive::folder_for(&profile) {
+                Ok(folder) => Some(folder),
+                Err(error) => {
+                    self.notice = Some(format!("The shared folder is not available: {error}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let (session, clipboard) = Session::start(
             &self.runtime,
             SessionConfig {
@@ -248,7 +260,7 @@ impl App {
                 layout,
                 accepted_certificate: accepted,
                 clipboard: true,
-                rdpdr: None,
+                shared_folder,
             },
             move || repaint_ctx.request_repaint(),
         );
@@ -505,6 +517,12 @@ impl App {
                         })
                         .response
                         .labelled_by(keyboard.id);
+                    ui.end_row();
+                    ui.label("");
+                    ui.checkbox(
+                        &mut editor.profile.share_folder,
+                        format!("Share a folder with the remote computer ({})", drive::REMOTE_PATH),
+                    );
                     ui.end_row();
                 });
             ui.label(
@@ -1057,6 +1075,18 @@ fn toolbar(ctx: &egui::Context, active: &mut ActiveSession, agent: &Agent) -> Op
                         }
                         if ui.button("Connect Claude…").clicked() {
                             action = Some(Action::ShowClaudeSetup);
+                        }
+                        if let Some(folder) = &active.session.shared_folder
+                            && ui
+                                .button("Shared folder")
+                                .on_hover_text(format!(
+                                    "{} on this computer is {} on the remote one.",
+                                    folder.display(),
+                                    drive::REMOTE_PATH
+                                ))
+                                .clicked()
+                        {
+                            drive::reveal(folder);
                         }
                         ui.separator();
                         if ui.button("Disconnect").clicked() {

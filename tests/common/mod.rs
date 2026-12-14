@@ -365,7 +365,7 @@ pub fn connect_with(server: &Server, accepted: Option<String>, clipboard: bool) 
             layout: DesktopLayout::for_window(u32::from(WIDTH), u32::from(HEIGHT), 1.0),
             accepted_certificate: accepted,
             clipboard,
-            rdpdr: None,
+            shared_folder: None,
         },
         || {},
     )
