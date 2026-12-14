@@ -161,3 +161,17 @@ fn start_screen_offers_a_new_connection() {
     harness.get_by_label("Save");
     harness.get_by_label("TLS");
 }
+
+#[test]
+fn claude_setup_shows_how_to_register_the_mcp_server() {
+    let settings = tempfile::tempdir().unwrap();
+    let (_runtime, mut harness) = start_app(1.0, Store::at(settings.path()));
+    harness.run();
+    harness.get_by_label("Connect Claude…").click();
+    harness.run();
+    harness.get_by_label("rdpilot is ready for the agent.");
+    harness.get_by_label("Claude Code (terminal)");
+    harness.get_by_label_contains("claude mcp add --scope user rdpilot -- ");
+    // Both the Claude Code command and the Claude Desktop configuration point to it.
+    assert_eq!(harness.get_all_by_label_contains("rdpilot-mcp").count(), 2);
+}

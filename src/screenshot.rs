@@ -11,7 +11,8 @@ use crate::framebuffer::{Framebuffer, Rect};
 const PATCH: u32 = 28;
 
 /// Image limits of the model the agent runs on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ImageTier {
     /// Claude 4.7 and later: 2576 px long edge, 4784 visual tokens.
     #[default]
@@ -44,7 +45,7 @@ impl std::str::FromStr for ImageTier {
 }
 
 /// Size limits for screenshots: the model tier plus a box (long side × short side).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScreenshotLimits {
     pub tier: ImageTier,
     pub max_long: u32,

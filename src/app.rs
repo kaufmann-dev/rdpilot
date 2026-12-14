@@ -10,7 +10,9 @@ use egui::{
 };
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 
+use crate::agent::Agent;
 use crate::clipboard::NativeClipboard;
+use crate::control::{self, endpoint::Endpoint};
 use crate::display::{DesktopLayout, ResizeDebouncer, snap_to_pixel};
 use crate::input::{self, HeldKeys, MouseButton, WheelAccumulator};
 use crate::keymap::{Combination, Layout};
@@ -29,9 +31,15 @@ const LAYOUTS: [(u32, &str); 4] = [
 
 /// Height of the strip at the top edge that reveals the toolbar.
 const TOOLBAR_REVEAL: f32 = 6.0;
+/// The agent's frame stays this long after its last action.
+const AGENT_SHOWN_FOR: Duration = Duration::from_millis(1500);
 
 pub struct App {
     runtime: tokio::runtime::Handle,
+    agent: Arc<Agent>,
+    /// Where `rdpilot-mcp` reaches this app, or why it cannot.
+    control: Result<Endpoint, String>,
+    show_claude_setup: bool,
     render_state: RenderState,
     store: Option<Store>,
     profiles: Vec<Profile>,
@@ -103,6 +111,8 @@ struct ActiveSession {
     pointer: Option<PointerSprite>,
     surface: Option<Surface>,
     toolbar: Option<Rect>,
+    /// The bar shown while the agent acts.
+    agent_bar: Option<Rect>,
     fullscreen: bool,
     last_mouse: Option<(u16, u16)>,
 }
@@ -134,6 +144,7 @@ enum Action {
     },
     Reconnect,
     CloseSession,
+    ShowClaudeSetup,
 }
 
 impl App {
@@ -144,6 +155,11 @@ impl App {
         store: Option<Store>,
     ) -> Result<Self, String> {
         theme::apply(&cc.egui_ctx);
+        let agent = Agent::new();
+        let repaint_ctx = cc.egui_ctx.clone();
+        agent.set_repaint(move || repaint_ctx.request_repaint());
+        let control =
+            control::serve(&runtime, Arc::clone(&agent)).map_err(|error| error.to_string());
         let render_state = cc
             .wgpu_render_state
             .clone()
@@ -158,6 +174,9 @@ impl App {
         };
         Ok(Self {
             runtime,
+            agent,
+            control,
+            show_claude_setup: false,
             render_state,
             store,
             profiles,
@@ -233,6 +252,7 @@ impl App {
             },
             move || repaint_ctx.request_repaint(),
         );
+        self.agent.set_session(Some(Arc::clone(&session)));
         let mut debouncer = ResizeDebouncer::default();
         debouncer.connected(layout);
         ctx.send_viewport_cmd(ViewportCommand::Title(format!(
@@ -251,12 +271,14 @@ impl App {
             pointer: None,
             surface: None,
             toolbar: None,
+            agent_bar: None,
             fullscreen: false,
             last_mouse: None,
         });
     }
 
     fn close(&mut self, mut active: ActiveSession) {
+        self.agent.set_session(None);
         let release = active.release_everything();
         active.session.try_send(release);
         active.session.disconnect();
@@ -290,6 +312,7 @@ impl App {
                     self.connect(ctx, profile, password, accepted);
                 }
             }
+            Action::ShowClaudeSetup => self.show_claude_setup = true,
             Action::CloseSession => {
                 if let Some(active) = self.active.take() {
                     if active.fullscreen {
@@ -321,6 +344,9 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.button("New connection").clicked() {
                             self.editor = Some(Editor::new(Profile::default(), true));
+                        }
+                        if ui.button("Connect Claude…").clicked() {
+                            self.show_claude_setup = true;
                         }
                     });
                 });
@@ -593,6 +619,7 @@ impl App {
     fn session_view(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         let ctx = ui.ctx().clone();
         let render_state = self.render_state.clone();
+        let agent = Arc::clone(&self.agent);
         let active = self.active.as_mut()?;
         let status = active.session.status();
         let ppp = ctx.pixels_per_point();
@@ -668,16 +695,90 @@ impl App {
                     }
                     draw_pointer(ui, &ctx, active, surface, ppp);
                 }
+                if agent.active_within(AGENT_SHOWN_FOR) {
+                    ui.painter().rect_stroke(
+                        area.shrink(1.0),
+                        CornerRadius::ZERO,
+                        Stroke::new(2.0, theme::AGENT),
+                        egui::StrokeKind::Inside,
+                    );
+                    ctx.request_repaint_after(AGENT_SHOWN_FOR);
+                }
 
                 action = status_overlay(ui, area, &status, active.session.profile.display_name());
             });
 
         if action.is_none() && status.is_connected() {
-            action = toolbar(&ctx, active);
+            action = toolbar(&ctx, active, &agent);
+            active.agent_bar = agent_bar(&ctx, &agent);
         } else {
             active.toolbar = None;
+            active.agent_bar = None;
         }
         action
+    }
+
+    fn claude_setup_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_claude_setup {
+            return;
+        }
+        let bridge = claude_bridge_path();
+        let code = format!(
+            "claude mcp add --scope user rdpilot -- \"{}\"",
+            bridge.display()
+        );
+        let desktop = serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": { "rdpilot": { "command": bridge.display().to_string() } }
+        }))
+        .unwrap_or_default();
+        let mut close = false;
+        egui::Modal::new(egui::Id::unique("claude_setup")).show(ctx, |ui| {
+            ui.set_width(560.0_f32.min(ctx.content_rect().width() - 40.0));
+            ui.label(RichText::new("Connect Claude").size(17.0).strong());
+            ui.add_space(theme::SPACING_SM);
+            ui.label(
+                "Register rdpilot's MCP server once. While a connection is open here, Claude can then see and \
+                 control the remote desktop. Nothing is installed on the remote computer.",
+            );
+            ui.add_space(theme::SPACING);
+            match &self.control {
+                Ok(_) => ui.colored_label(theme::SUCCESS, "rdpilot is ready for the agent."),
+                Err(error) => ui.colored_label(theme::ERROR, format!("The agent cannot reach rdpilot: {error}")),
+            };
+            ui.add_space(theme::SPACING);
+            let snippet = |ui: &mut egui::Ui, title: &str, text: &str| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).strong());
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(text.to_owned());
+                    }
+                });
+                Frame::new()
+                    .fill(theme::WELL)
+                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(theme::RADIUS_SM as u8))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(text).font(FontId::monospace(12.0)));
+                    });
+                ui.add_space(theme::SPACING);
+            };
+            snippet(ui, "Claude Code (terminal)", &code);
+            snippet(ui, "Claude Desktop (claude_desktop_config.json)", &desktop);
+            ui.label(
+                RichText::new("The blue frame shows when the agent acts. Your mouse and keyboard pause while it does; Stop agent ends it at once.")
+                    .color(theme::MUTED)
+                    .size(12.0),
+            );
+            ui.add_space(theme::SPACING);
+            if ui.button("Close").clicked() {
+                close = true;
+            }
+        });
+        if close {
+            self.show_claude_setup = false;
+        }
     }
 }
 
@@ -899,7 +1000,7 @@ fn status_overlay(ui: &mut egui::Ui, area: Rect, status: &Status, name: &str) ->
 }
 
 /// The toolbar at the top edge, shown while the mouse is there.
-fn toolbar(ctx: &egui::Context, active: &mut ActiveSession) -> Option<Action> {
+fn toolbar(ctx: &egui::Context, active: &mut ActiveSession, agent: &Agent) -> Option<Action> {
     let content = ctx.content_rect();
     let hover = ctx.pointer_hover_pos();
     let near_top = hover.is_some_and(|pos| pos.y <= content.top() + TOOLBAR_REVEAL);
@@ -940,6 +1041,24 @@ fn toolbar(ctx: &egui::Context, active: &mut ActiveSession) -> Option<Action> {
                             active.send_combination("super");
                         }
                         ui.separator();
+                        let (label, hint) = if agent.is_enabled() {
+                            (
+                                "Stop agent",
+                                "The agent may control this desktop. Click to stop it.",
+                            )
+                        } else {
+                            (
+                                "Allow agent",
+                                "The agent is paused. Click to let it control this desktop again.",
+                            )
+                        };
+                        if ui.button(label).on_hover_text(hint).clicked() {
+                            agent.set_enabled(!agent.is_enabled());
+                        }
+                        if ui.button("Connect Claude…").clicked() {
+                            action = Some(Action::ShowClaudeSetup);
+                        }
+                        ui.separator();
                         if ui.button("Disconnect").clicked() {
                             action = Some(Action::CloseSession);
                         }
@@ -948,6 +1067,45 @@ fn toolbar(ctx: &egui::Context, active: &mut ActiveSession) -> Option<Action> {
         });
     active.toolbar = Some(response.response.rect);
     action
+}
+
+/// While the agent acts: what is happening and a button to stop it.
+fn agent_bar(ctx: &egui::Context, agent: &Agent) -> Option<Rect> {
+    if !agent.active_within(AGENT_SHOWN_FOR) {
+        return None;
+    }
+    let response = egui::Area::new(egui::Id::unique("agent_bar"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -10.0))
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(theme::OVERLAY_BG)
+                .stroke(Stroke::new(1.0, theme::AGENT))
+                .corner_radius(CornerRadius::same(theme::RADIUS as u8))
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(theme::AGENT, "Agent is in control");
+                        if ui.button("Stop agent").clicked() {
+                            agent.set_enabled(false);
+                        }
+                    });
+                });
+        });
+    Some(response.response.rect)
+}
+
+/// `rdpilot-mcp`, installed next to this program.
+fn claude_bridge_path() -> std::path::PathBuf {
+    let name = if cfg!(windows) {
+        "rdpilot-mcp.exe"
+    } else {
+        "rdpilot-mcp"
+    };
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
+        .unwrap_or_else(|| name.into())
 }
 
 fn chip(ui: &egui::Ui, anchor: Pos2, align: Align2, text: &str) {
@@ -980,9 +1138,12 @@ fn banner(ui: &mut egui::Ui, text: &str, color: Color32, fill: Color32, border: 
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        if self.editor.is_some() || self.prompt.is_some() {
+        if self.editor.is_some() || self.prompt.is_some() || self.show_claude_setup {
             return;
         }
+        // While the agent sends input, the human's input is not forwarded (the toolbar and the
+        // agent's stop button keep working).
+        let agent_busy = self.agent.is_busy();
         let Some(active) = self.active.as_mut() else {
             return;
         };
@@ -1002,8 +1163,8 @@ impl eframe::App for App {
             return;
         };
         let typing_locally = ctx.egui_wants_keyboard_input();
-        let toolbar = active.toolbar;
-        let over_toolbar = |pos: Pos2| toolbar.is_some_and(|bar| bar.contains(pos));
+        let overlays = [active.toolbar, active.agent_bar];
+        let over_toolbar = |pos: Pos2| overlays.iter().flatten().any(|bar| bar.contains(pos));
 
         raw_input.events.retain(|event| match event {
             Event::Key {
@@ -1090,6 +1251,9 @@ impl eframe::App for App {
             active.fullscreen = !active.fullscreen;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(active.fullscreen));
         }
+        if agent_busy {
+            events.clear();
+        }
         if !events.is_empty() {
             active.session.try_send(events);
         }
@@ -1114,6 +1278,7 @@ impl eframe::App for App {
         }
         self.editor_dialog(&ctx);
         self.password_dialog(&ctx);
+        self.claude_setup_dialog(&ctx);
     }
 
     fn on_exit(&mut self) {

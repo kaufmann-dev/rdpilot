@@ -72,6 +72,7 @@ wgpu = { version = "30.0", default-features = false, features = ["metal"] }
 async-trait = "0.1"
 ironrdp-server = { version = "0.14.0", default-features = false, features = ["helper", "rustls-aws-lc-rs"] }
 rcgen = "0.14"
+rmcp = { version = "3.13", features = ["client", "server", "transport-io", "macros"] }
 egui_kittest = { version = "0.38.0", default-features = false, features = ["eframe", "wgpu"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = "3.27"
