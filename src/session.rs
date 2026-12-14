@@ -1,0 +1,452 @@
+//! One RDP connection: builds the IronRDP configuration from a profile, runs the client on the
+//! Tokio runtime, and turns its output into framebuffer updates and session state.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use ironrdp_client::config::{ClipboardType, ConfigBuilder, Destination};
+use ironrdp_client::output_channel::output_channel;
+use ironrdp_client::rdp::{
+    AutoReconnectDecision, RdpClient, RdpInputEvent, RdpInputSender, RdpOutputEvent,
+};
+use ironrdp_graphics::pointer::DecodedPointer;
+use ironrdp_pdu::input::fast_path::FastPathInputEvent;
+use ironrdp_pdu::rdp::client_info::PerformanceFlags;
+use smallvec::SmallVec;
+use tokio::runtime::Handle;
+use tracing::{debug, info, warn};
+
+use crate::display::DesktopLayout;
+use crate::framebuffer::{Rect, SharedFramebuffer};
+use crate::profile::{Profile, Security, fingerprint};
+
+/// Most input events sent in one batch (a fast-path input PDU holds at most 255).
+const MAX_EVENTS_PER_BATCH: usize = 200;
+/// Output events the network side may queue before it waits for the consumer.
+const OUTPUT_QUEUE: usize = 256;
+
+/// What is needed to open a connection.
+pub struct SessionConfig {
+    pub profile: Profile,
+    pub password: String,
+    pub layout: DesktopLayout,
+    /// Certificate fingerprint accepted for this server (pinned or trusted once).
+    pub accepted_certificate: Option<String>,
+    pub clipboard: Option<Box<dyn ironrdp_cliprdr::backend::CliprdrBackendFactory + Send>>,
+    pub rdpdr: Option<Box<dyn ironrdp_rdpdr::RdpdrBackendFactory + Send>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Connecting,
+    Connected,
+    Reconnecting {
+        attempt: u32,
+        maximum: u32,
+    },
+    /// The server's certificate is neither trusted by the system nor accepted before.
+    UntrustedCertificate {
+        endpoint: String,
+        fingerprint: String,
+    },
+    Failed(String),
+    Disconnected,
+}
+
+impl Status {
+    pub fn is_connected(&self) -> bool {
+        matches!(self, Self::Connected)
+    }
+
+    pub fn is_finished(&self) -> bool {
+        matches!(
+            self,
+            Self::UntrustedCertificate { .. } | Self::Failed(_) | Self::Disconnected
+        )
+    }
+}
+
+/// The remote cursor's look.
+#[derive(Clone, Debug, Default)]
+pub enum Pointer {
+    #[default]
+    Default,
+    Hidden,
+    Bitmap(Arc<DecodedPointer>),
+}
+
+#[derive(Debug)]
+pub struct SessionState {
+    pub status: Status,
+    pub pointer: Pointer,
+    /// Increments whenever `pointer` changes, so the UI re-uploads its texture.
+    pub pointer_version: u64,
+    /// Last known cursor position in desktop pixels.
+    pub pointer_position: Option<(u16, u16)>,
+    pub logged_in: bool,
+    /// Last logon problem the server reported.
+    pub logon_message: Option<String>,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            status: Status::Connecting,
+            pointer: Pointer::Default,
+            pointer_version: 0,
+            pointer_position: None,
+            logged_in: false,
+            logon_message: None,
+        }
+    }
+}
+
+/// A running connection. Dropping it closes the connection.
+pub struct Session {
+    pub profile: Profile,
+    pub framebuffer: SharedFramebuffer,
+    state: Arc<Mutex<SessionState>>,
+    input: RdpInputSender,
+}
+
+impl Session {
+    /// Starts connecting on `runtime`. `repaint` is called whenever something visible changed.
+    pub fn start(
+        runtime: &Handle,
+        config: SessionConfig,
+        repaint: impl Fn() + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        let state = Arc::new(Mutex::new(SessionState::default()));
+        let framebuffer = SharedFramebuffer::default();
+        let seen_certificate = Arc::new(Mutex::new(None::<String>));
+        let profile = config.profile.clone();
+        let endpoint = profile.endpoint();
+
+        let built = build_config(&config, Arc::clone(&seen_certificate));
+        let (output_sender, mut output) = output_channel(OUTPUT_QUEUE);
+        let (input, client) = match built {
+            Ok(rdp_config) => {
+                let mut client = RdpClient::new(rdp_config, output_sender)
+                    .with_desktop_updates()
+                    .with_auto_reconnect(5);
+                if let Some(factory) = config.clipboard {
+                    client = client.with_cliprdr_backend_factory(factory);
+                }
+                if let Some(factory) = config.rdpdr {
+                    client = client.with_rdpdr_backend_factory(factory);
+                }
+                (client.input_sender(), Some(client))
+            }
+            Err(error) => {
+                lock(&state).status = Status::Failed(format!("{error:#}"));
+                (RdpInputSender::channel(1).0, None)
+            }
+        };
+
+        let session = Arc::new(Self {
+            profile,
+            framebuffer: framebuffer.clone(),
+            state: Arc::clone(&state),
+            input,
+        });
+
+        if let Some(client) = client {
+            // The client future is not `Send` (its channel factories are not `Sync`), so it gets
+            // a thread of its own that drives it on the shared runtime.
+            let handle = runtime.clone();
+            let spawned = std::thread::Builder::new()
+                .name("rdp-session".into())
+                .spawn(move || handle.block_on(client.run()));
+            if let Err(error) = spawned {
+                lock(&state).status =
+                    Status::Failed(format!("could not start the session thread: {error}"));
+            }
+            let repaint = Arc::new(repaint);
+            runtime.spawn(async move {
+                while let Some(event) = output.recv().await {
+                    let finished =
+                        handle_output(event, &state, &framebuffer, &seen_certificate, &endpoint);
+                    repaint();
+                    if finished {
+                        break;
+                    }
+                }
+                let mut state = lock(&state);
+                if !state.status.is_finished() {
+                    state.status = Status::Disconnected;
+                }
+                drop(state);
+                repaint();
+            });
+        }
+        session
+    }
+
+    pub fn state(&self) -> MutexGuard<'_, SessionState> {
+        lock(&self.state)
+    }
+
+    pub fn status(&self) -> Status {
+        self.state().status.clone()
+    }
+
+    /// Queues input without waiting. Returns false when the queue is full or closed.
+    pub fn try_send(&self, events: Vec<FastPathInputEvent>) -> bool {
+        events.chunks(MAX_EVENTS_PER_BATCH).all(|chunk| {
+            self.input
+                .try_send(RdpInputEvent::FastPath(SmallVec::from_slice(chunk)))
+                .is_ok()
+        })
+    }
+
+    /// Queues input, waiting while the queue is full. Returns false once the session is closed.
+    pub async fn send(&self, events: Vec<FastPathInputEvent>) -> bool {
+        for chunk in events.chunks(MAX_EVENTS_PER_BATCH) {
+            let mut event = RdpInputEvent::FastPath(SmallVec::from_slice(chunk));
+            loop {
+                match self.input.try_send(event) {
+                    Ok(()) => break,
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                        event = returned;
+                        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                    }
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// Records where the cursor was moved to, for screenshots.
+    pub fn set_pointer_position(&self, x: u16, y: u16) {
+        self.state().pointer_position = Some((x, y));
+    }
+
+    /// Asks the server to follow a new window size.
+    pub fn resize(&self, layout: DesktopLayout) {
+        let _ = self.input.try_send(RdpInputEvent::Resize {
+            width: layout.width,
+            height: layout.height,
+            scale_factor: layout.scale_factor,
+            physical_size: Some(layout.physical_size),
+        });
+    }
+
+    /// The input sender, for channels such as the clipboard.
+    pub fn input_sender(&self) -> &RdpInputSender {
+        &self.input
+    }
+
+    pub fn disconnect(&self) {
+        self.input.request_graceful_close();
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.input.request_close();
+    }
+}
+
+fn lock(state: &Mutex<SessionState>) -> MutexGuard<'_, SessionState> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn client_name() -> String {
+    let name: String = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "rdpilot".to_owned())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(15)
+        .collect();
+    if name.is_empty() {
+        "rdpilot".to_owned()
+    } else {
+        name
+    }
+}
+
+fn build_config(
+    config: &SessionConfig,
+    seen_certificate: Arc<Mutex<Option<String>>>,
+) -> anyhow::Result<ironrdp_client::config::Config> {
+    let profile = &config.profile;
+    let layout = config.layout;
+    let accepted = config.accepted_certificate.clone();
+    let callback: ironrdp_tls::CertificateValidationCallback =
+        Arc::new(move |der: &[u8], endpoint: &str, problem: &str| {
+            let seen = fingerprint(der);
+            if accepted.as_deref() == Some(seen.as_str()) {
+                return true;
+            }
+            info!(endpoint, problem, "server certificate is not trusted yet");
+            *seen_certificate.lock().unwrap_or_else(|p| p.into_inner()) = Some(seen);
+            false
+        });
+
+    let mut builder = ConfigBuilder::new()
+        .with_destination(Destination::new(profile.endpoint())?)
+        .with_username(profile.username.clone())
+        .with_password(config.password.clone())
+        .with_client_name(client_name())
+        .with_keyboard_layout(profile.keyboard_layout)
+        .with_desktop_width(layout.width)
+        .with_desktop_height(layout.height)
+        .with_desktop_scale_factor(layout.scale_factor)
+        .with_device_scale_factor(layout.device_scale_factor())
+        .with_desktop_physical_size(layout.physical_size.0, layout.physical_size.1)
+        .with_color_depth(32)
+        .with_performance_flags(
+            PerformanceFlags::ENABLE_FONT_SMOOTHING | PerformanceFlags::ENABLE_DESKTOP_COMPOSITION,
+        )
+        .with_compression(true)
+        // Sharp picture: the graphics pipeline with its lossless codecs, never H.264.
+        .with_graphics_pipeline(true)
+        .with_h264_decoder(None)
+        .with_server_pointer(true)
+        .with_pointer_software_rendering(false)
+        .with_certificate_validation(ironrdp_tls::CertificateValidation::Strict)
+        .with_certificate_validation_callback(callback)
+        .with_clipboard(if config.clipboard.is_some() {
+            ClipboardType::Enable
+        } else {
+            ClipboardType::Disable
+        });
+    if !profile.domain.trim().is_empty() {
+        builder = builder.with_domain(profile.domain.trim().to_owned());
+    }
+    builder = match profile.security {
+        Security::Nla => builder.with_tls(true).with_credssp(true),
+        // TLS without CredSSP: the credentials log on at the Windows logon screen.
+        Security::Tls => builder
+            .with_tls(true)
+            .with_credssp(false)
+            .with_autologon(true),
+    };
+    if config.rdpdr.is_some() {
+        builder = builder.with_rdpdr(true);
+    }
+    builder.build()
+}
+
+/// Applies one output event. Returns true when the session is over.
+fn handle_output(
+    event: RdpOutputEvent,
+    state: &Mutex<SessionState>,
+    framebuffer: &SharedFramebuffer,
+    seen_certificate: &Mutex<Option<String>>,
+    endpoint: &str,
+) -> bool {
+    match event {
+        RdpOutputEvent::Connected | RdpOutputEvent::AutoReconnected => {
+            info!("connected");
+            lock(state).status = Status::Connected;
+        }
+        RdpOutputEvent::LoginComplete => lock(state).logged_in = true,
+        RdpOutputEvent::Image {
+            buffer,
+            width,
+            height,
+        } => {
+            framebuffer
+                .update(|fb| fb.replace(buffer, u32::from(width.get()), u32::from(height.get())));
+        }
+        RdpOutputEvent::DesktopUpdate(update) => {
+            let (buffer, width, height, region) = update.into_parts();
+            let rect = Rect::new(
+                u32::from(region.left),
+                u32::from(region.top),
+                u32::from(region.right) - u32::from(region.left) + 1,
+                u32::from(region.bottom) - u32::from(region.top) + 1,
+            );
+            framebuffer.update(|fb| {
+                fb.apply(
+                    &buffer,
+                    u32::from(width.get()),
+                    u32::from(height.get()),
+                    rect,
+                )
+            });
+        }
+        RdpOutputEvent::PointerDefault => set_pointer(state, Pointer::Default),
+        RdpOutputEvent::PointerHidden => set_pointer(state, Pointer::Hidden),
+        RdpOutputEvent::PointerBitmap(pointer) => set_pointer(state, Pointer::Bitmap(pointer)),
+        RdpOutputEvent::PointerPosition { x, y } => lock(state).pointer_position = Some((x, y)),
+        RdpOutputEvent::AutoReconnecting {
+            attempt,
+            maximum_attempts,
+            response,
+            ..
+        } => {
+            lock(state).status = Status::Reconnecting {
+                attempt,
+                maximum: maximum_attempts,
+            };
+            let _ = response.send(AutoReconnectDecision::Continue);
+        }
+        RdpOutputEvent::LogonError(info) => {
+            warn!(?info, "logon problem");
+            lock(state).logon_message = Some(format!("{info:?}"));
+        }
+        RdpOutputEvent::ConnectionFailure(error) => {
+            let seen = seen_certificate
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            let mut state = lock(state);
+            state.status = match seen {
+                Some(fingerprint) => Status::UntrustedCertificate {
+                    endpoint: endpoint.to_owned(),
+                    fingerprint,
+                },
+                None => Status::Failed(describe_failure(&error.to_string())),
+            };
+            return true;
+        }
+        RdpOutputEvent::Terminated(result) => {
+            let mut state = lock(state);
+            if !state.status.is_finished() {
+                state.status = match result {
+                    Ok(reason) => {
+                        info!(?reason, "session ended");
+                        Status::Disconnected
+                    }
+                    Err(error) => Status::Failed(describe_failure(&error.to_string())),
+                };
+            }
+            return true;
+        }
+        other => debug!(event = ?std::mem::discriminant(&other), "unhandled output event"),
+    }
+    false
+}
+
+fn set_pointer(state: &Mutex<SessionState>, pointer: Pointer) {
+    let mut state = lock(state);
+    state.pointer = pointer;
+    state.pointer_version += 1;
+}
+
+/// Turns IronRDP errors into something a user can act on.
+fn describe_failure(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    let hint = if lower.contains("credssp") || lower.contains("nla") || lower.contains("hybrid") {
+        Some("If the server does not use Network Level Authentication, choose security \"TLS\".")
+    } else if lower.contains("connection refused")
+        || lower.contains("timed out")
+        || lower.contains("dns")
+    {
+        Some("Check the server address and that the computer is reachable.")
+    } else if lower.contains("logon") || lower.contains("password") || lower.contains("credential")
+    {
+        Some("Check user name, domain and password.")
+    } else {
+        None
+    };
+    match hint {
+        Some(hint) => format!("{error}\n\n{hint}"),
+        None => error.to_owned(),
+    }
+}

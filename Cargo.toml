@@ -1,0 +1,85 @@
+[package]
+name = "rdpilot"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT OR Apache-2.0"
+description = "Fast, sharp RDP client with a built-in MCP server for AI agents"
+repository = "https://github.com/kaufmann-dev/rdpilot"
+authors = ["David Kaufmann"]
+
+[lib]
+name = "rdpilot"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rdpilot"
+path = "src/main.rs"
+
+[[bin]]
+name = "rdpilot-mcp"
+path = "src/bin/rdpilot-mcp.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bytemuck = { version = "1.25", features = ["derive"] }
+directories = "6.0.0"
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "system_fonts", "wayland", "x11", "wgpu_no_default_features"] }
+egui = { version = "0.38.0", default-features = false }
+egui-wgpu = { version = "0.38.0", default-features = false }
+fast_image_resize = "6.2"
+interprocess = { version = "2.4", features = ["tokio"] }
+ironrdp-client = { version = "0.2.0", features = ["rustls", "clipboard", "rdpdr"] }
+ironrdp-cliprdr = "0.9.1"
+ironrdp-connector = "0.13.0"
+ironrdp-graphics = "0.11.2"
+ironrdp-pdu = "0.11.1"
+ironrdp-rdpdr = "0.9.1"
+ironrdp-tls = "0.3.1"
+keyring = "4.2"
+png = "0.18"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
+rmcp = { version = "3.13", features = ["server", "transport-io", "macros"] }
+schemars = "1.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+smallvec = "1.15"
+sys-locale = "0.3"
+thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "io-std"] }
+toml = "1.2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wgpu = { version = "30.0", default-features = false, features = ["std", "wgsl"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wgpu = { version = "30.0", default-features = false, features = ["vulkan", "gles"] }
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "30.0", default-features = false, features = ["dx12", "vulkan"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { version = "0.1", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "30.0", default-features = false, features = ["metal"] }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.0", default-features = false, features = ["eframe", "wgpu"] }
+tempfile = "3.27"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[lints.rust]
+unsafe_code = "forbid"
