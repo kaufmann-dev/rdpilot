@@ -10,6 +10,7 @@ use egui::{
 };
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 
+use crate::clipboard::NativeClipboard;
 use crate::display::{DesktopLayout, ResizeDebouncer, snap_to_pixel};
 use crate::input::{self, HeldKeys, MouseButton, WheelAccumulator};
 use crate::keymap::{Combination, Layout};
@@ -91,6 +92,8 @@ struct PointerSprite {
 
 struct ActiveSession {
     session: Arc<Session>,
+    /// The system clipboard; it belongs to this thread.
+    clipboard: Option<NativeClipboard>,
     password: String,
     texture: DesktopTexture,
     debouncer: ResizeDebouncer,
@@ -218,14 +221,14 @@ impl App {
         let size = ctx.content_rect().size() * ppp;
         let layout = DesktopLayout::for_window(size.x.round() as u32, size.y.round() as u32, ppp);
         let repaint_ctx = ctx.clone();
-        let session = Session::start(
+        let (session, clipboard) = Session::start(
             &self.runtime,
             SessionConfig {
                 profile: profile.clone(),
                 password: password.clone(),
                 layout,
                 accepted_certificate: accepted,
-                clipboard: None,
+                clipboard: true,
                 rdpdr: None,
             },
             move || repaint_ctx.request_repaint(),
@@ -238,6 +241,7 @@ impl App {
         )));
         self.active = Some(ActiveSession {
             session,
+            clipboard,
             password,
             texture: DesktopTexture::default(),
             debouncer,
@@ -1093,6 +1097,14 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if let Some(again) = self
+            .active
+            .as_mut()
+            .and_then(|active| active.clipboard.as_mut())
+            .and_then(NativeClipboard::poll)
+        {
+            ctx.request_repaint_after(again);
+        }
         if self.active.is_some() {
             if let Some(action) = self.session_view(ui) {
                 self.apply(&ctx, action);

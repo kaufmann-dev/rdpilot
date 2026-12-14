@@ -6,11 +6,18 @@ use std::num::{NonZeroU16, NonZeroUsize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use ironrdp_cliprdr::backend::{ClipboardMessage, CliprdrBackend, CliprdrBackendFactory};
+use ironrdp_cliprdr::pdu::{
+    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest,
+    FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
+};
+use ironrdp_core::{IntoOwned as _, impl_as_any};
 use ironrdp_pdu::rdp::capability_sets::BitmapCodecs;
 use ironrdp_server::{
-    BitmapUpdate, Credentials, DesktopSize, DisplayContext, DisplayUpdate,
+    BitmapUpdate, CliprdrServerFactory, Credentials, DesktopSize, DisplayContext, DisplayUpdate,
     ExactMatchCredentialValidator, KeyboardEvent, MouseEvent, RdpServer, RdpServerDisplay,
-    RdpServerDisplayUpdates, RdpServerInputHandler, ServerResult, TlsIdentityCtx,
+    RdpServerDisplayUpdates, RdpServerInputHandler, ServerEvent, ServerEventSender, ServerResult,
+    TlsIdentityCtx,
 };
 use rdpilot::display::DesktopLayout;
 use rdpilot::profile::{Profile, Security, fingerprint};
@@ -106,11 +113,130 @@ impl RdpServerInputHandler for InputHandler {
     }
 }
 
+/// The server side of the clipboard: what the client offered and sent, and text to offer it.
+#[derive(Default)]
+pub struct ServerClipboardState {
+    pub sender: Option<mpsc::UnboundedSender<ServerEvent>>,
+    /// Formats the client last announced.
+    pub client_formats: Vec<ClipboardFormatId>,
+    /// Text the client sent in answer to a paste.
+    pub received: Option<String>,
+    /// Text the server offers.
+    pub offered: Option<String>,
+}
+
+pub type ServerClipboard = Arc<Mutex<ServerClipboardState>>;
+
+impl ServerClipboardStateExt for ServerClipboard {
+    fn send(&self, message: ClipboardMessage) {
+        let sender = self
+            .lock()
+            .unwrap()
+            .sender
+            .clone()
+            .expect("the server set the event sender");
+        sender.send(ServerEvent::Clipboard(message)).unwrap();
+    }
+
+    fn offer(&self, text: &str) {
+        self.lock().unwrap().offered = Some(text.to_owned());
+        self.send(ClipboardMessage::SendInitiateCopy(vec![
+            ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT),
+        ]));
+    }
+
+    fn paste(&self) {
+        self.send(ClipboardMessage::SendInitiatePaste(
+            ClipboardFormatId::CF_UNICODETEXT,
+        ));
+    }
+}
+
+pub trait ServerClipboardStateExt {
+    fn send(&self, message: ClipboardMessage);
+    /// Copies text on the server.
+    fn offer(&self, text: &str);
+    /// Asks the client for its clipboard text.
+    fn paste(&self);
+}
+
+#[derive(Clone)]
+struct ClipboardFactory(ServerClipboard);
+
+impl CliprdrBackendFactory for ClipboardFactory {
+    fn build_cliprdr_backend(&self) -> Box<dyn CliprdrBackend> {
+        Box::new(ServerBackend(self.0.clone()))
+    }
+}
+
+impl ServerEventSender for ClipboardFactory {
+    fn set_sender(&mut self, sender: mpsc::UnboundedSender<ServerEvent>) {
+        self.0.lock().unwrap().sender = Some(sender);
+    }
+}
+
+impl CliprdrServerFactory for ClipboardFactory {}
+
+struct ServerBackend(ServerClipboard);
+
+impl std::fmt::Debug for ServerBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ServerBackend")
+    }
+}
+
+impl_as_any!(ServerBackend);
+
+impl CliprdrBackend for ServerBackend {
+    fn temporary_directory(&self) -> &str {
+        ".cliprdr"
+    }
+
+    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        ClipboardGeneralCapabilityFlags::empty()
+    }
+
+    fn on_ready(&mut self) {}
+
+    fn on_request_format_list(&mut self) {}
+
+    fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
+
+    fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
+        self.0.lock().unwrap().client_formats = available_formats.iter().map(|f| f.id).collect();
+    }
+
+    fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        let offered = self.0.lock().unwrap().offered.clone();
+        let response = match offered {
+            Some(text) if request.format == ClipboardFormatId::CF_UNICODETEXT => {
+                FormatDataResponse::new_unicode_string(&text)
+            }
+            _ => FormatDataResponse::new_error(),
+        };
+        self.0
+            .send(ClipboardMessage::SendFormatData(response.into_owned()));
+    }
+
+    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        self.0.lock().unwrap().received = response.to_unicode_string().ok();
+    }
+
+    fn on_file_contents_request(&mut self, _: FileContentsRequest) {}
+
+    fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
+
+    fn on_lock(&mut self, _: LockDataId) {}
+
+    fn on_unlock(&mut self, _: LockDataId) {}
+}
+
 pub struct Server {
     pub port: u16,
     pub fingerprint: String,
     pub updates: UpdateSlot,
     pub input: std::sync::mpsc::Receiver<Input>,
+    pub clipboard: ServerClipboard,
     _certificates: tempfile::TempDir,
 }
 
@@ -133,11 +259,19 @@ pub fn write_identity(folder: &Path) -> (TlsIdentityCtx, String) {
 }
 
 pub fn start_server() -> Server {
+    if let Ok(filter) = std::env::var("RDPILOT_TEST_LOG") {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_test_writer()
+            .try_init();
+    }
     let certificates = tempfile::tempdir().unwrap();
     let (identity, fingerprint) = write_identity(certificates.path());
     let port = free_port();
     let updates: UpdateSlot = Arc::default();
     let (input_sender, input) = std::sync::mpsc::channel();
+    let clipboard = ServerClipboard::default();
+    let clipboard_factory = ClipboardFactory(clipboard.clone());
     let display = Display {
         slot: Arc::clone(&updates),
     };
@@ -156,6 +290,7 @@ pub fn start_server() -> Server {
                 .with_display_handler(display)
                 // Plain bitmaps are lossless, so the picture can be compared exactly.
                 .with_bitmap_codecs(BitmapCodecs(Vec::new()))
+                .with_cliprdr_factory(Some(Box::new(clipboard_factory)))
                 .with_credential_validator(Some(Arc::new(ExactMatchCredentialValidator::new(
                     Credentials {
                         username: "agent".into(),
@@ -172,6 +307,7 @@ pub fn start_server() -> Server {
         fingerprint,
         updates,
         input,
+        clipboard,
         _certificates: certificates,
     }
 }
@@ -191,6 +327,10 @@ pub fn profile(server: &Server) -> Profile {
 }
 
 pub fn connect(server: &Server, accepted: Option<String>) -> Arc<Session> {
+    connect_with(server, accepted, false)
+}
+
+pub fn connect_with(server: &Server, accepted: Option<String>, clipboard: bool) -> Arc<Session> {
     let profile = profile(server);
     Session::start(
         &tokio::runtime::Handle::current(),
@@ -199,9 +339,10 @@ pub fn connect(server: &Server, accepted: Option<String>) -> Arc<Session> {
             password: "secret".into(),
             layout: DesktopLayout::for_window(u32::from(WIDTH), u32::from(HEIGHT), 1.0),
             accepted_certificate: accepted,
-            clipboard: None,
+            clipboard,
             rdpdr: None,
         },
         || {},
     )
+    .0
 }

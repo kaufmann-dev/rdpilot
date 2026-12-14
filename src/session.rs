@@ -16,6 +16,7 @@ use smallvec::SmallVec;
 use tokio::runtime::Handle;
 use tracing::{debug, info, warn};
 
+use crate::clipboard::{ClipboardHub, NativeClipboard};
 use crate::display::DesktopLayout;
 use crate::framebuffer::{Rect, SharedFramebuffer};
 use crate::profile::{Profile, Security, fingerprint};
@@ -32,7 +33,9 @@ pub struct SessionConfig {
     pub layout: DesktopLayout,
     /// Certificate fingerprint accepted for this server (pinned or trusted once).
     pub accepted_certificate: Option<String>,
-    pub clipboard: Option<Box<dyn ironrdp_cliprdr::backend::CliprdrBackendFactory + Send>>,
+    /// Redirect the clipboard. Must then be called on the UI thread, which owns the system
+    /// clipboard.
+    pub clipboard: bool,
     pub rdpdr: Option<Box<dyn ironrdp_rdpdr::RdpdrBackendFactory + Send>>,
 }
 
@@ -105,17 +108,20 @@ impl Default for SessionState {
 pub struct Session {
     pub profile: Profile,
     pub framebuffer: SharedFramebuffer,
+    /// The remote clipboard, when clipboard redirection is on.
+    pub clipboard: Option<Arc<ClipboardHub>>,
     state: Arc<Mutex<SessionState>>,
     input: RdpInputSender,
 }
 
 impl Session {
     /// Starts connecting on `runtime`. `repaint` is called whenever something visible changed.
+    /// The returned system clipboard has to stay alive, on this thread, as long as the session.
     pub fn start(
         runtime: &Handle,
         config: SessionConfig,
         repaint: impl Fn() + Send + Sync + 'static,
-    ) -> Arc<Self> {
+    ) -> (Arc<Self>, Option<NativeClipboard>) {
         let state = Arc::new(Mutex::new(SessionState::default()));
         let framebuffer = SharedFramebuffer::default();
         let seen_certificate = Arc::new(Mutex::new(None::<String>));
@@ -124,13 +130,20 @@ impl Session {
 
         let built = build_config(&config, Arc::clone(&seen_certificate));
         let (output_sender, mut output) = output_channel(OUTPUT_QUEUE);
+        let mut hub = None;
+        let mut native = None;
         let (input, client) = match built {
             Ok(rdp_config) => {
                 let mut client = RdpClient::new(rdp_config, output_sender)
                     .with_desktop_updates()
                     .with_auto_reconnect(5);
-                if let Some(factory) = config.clipboard {
-                    client = client.with_cliprdr_backend_factory(factory);
+                if config.clipboard {
+                    let clipboard = ClipboardHub::new(client.input_sender());
+                    let (system, factory) = NativeClipboard::create(clipboard.native_proxy());
+                    let stub = system.is_none();
+                    client = client.with_cliprdr_backend_factory(clipboard.factory(factory, stub));
+                    native = system;
+                    hub = Some(clipboard);
                 }
                 if let Some(factory) = config.rdpdr {
                     client = client.with_rdpdr_backend_factory(factory);
@@ -146,6 +159,7 @@ impl Session {
         let session = Arc::new(Self {
             profile,
             framebuffer: framebuffer.clone(),
+            clipboard: hub,
             state: Arc::clone(&state),
             input,
         });
@@ -179,7 +193,7 @@ impl Session {
                 repaint();
             });
         }
-        session
+        (session, native)
     }
 
     pub fn state(&self) -> MutexGuard<'_, SessionState> {
@@ -336,7 +350,7 @@ fn build_config(
         .with_pointer_software_rendering(false)
         .with_certificate_validation(ironrdp_tls::CertificateValidation::Strict)
         .with_certificate_validation_callback(callback)
-        .with_clipboard(if config.clipboard.is_some() {
+        .with_clipboard(if config.clipboard {
             ClipboardType::Enable
         } else {
             ClipboardType::Disable

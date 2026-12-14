@@ -5,7 +5,10 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{HEIGHT, Input, Server, WIDTH, bitmap, connect, pattern, start_server};
+use common::{
+    HEIGHT, Input, Server, ServerClipboardStateExt as _, WIDTH, bitmap, connect, connect_with,
+    pattern, start_server,
+};
 use ironrdp_server::{DisplayUpdate, KeyboardEvent, MouseButton as ServerButton, MouseEvent};
 use rdpilot::display::DesktopLayout;
 use rdpilot::framebuffer::Rect;
@@ -177,15 +180,57 @@ async fn wrong_password_is_refused() {
             password: "wrong".into(),
             layout: DesktopLayout::for_window(u32::from(WIDTH), u32::from(HEIGHT), 1.0),
             accepted_certificate: Some(server.fingerprint.clone()),
-            clipboard: None,
+            clipboard: false,
             rdpdr: None,
         },
         || {},
-    );
+    )
+    .0;
     wait_for("the refusal", || session.status().is_finished()).await;
     assert!(
         matches!(session.status(), Status::Failed(_)),
         "{:?}",
         session.status()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_reads_and_writes_the_remote_clipboard() {
+    let server = start_server();
+    let session = connect_with(&server, Some(server.fingerprint.clone()), true);
+    let hub = session
+        .clipboard
+        .clone()
+        .expect("clipboard redirection is on");
+    wait_for("the clipboard channel", || {
+        assert!(!session.status().is_finished(), "{:?}", session.status());
+        hub.is_ready()
+    })
+    .await;
+
+    // Agent → remote.
+    hub.write("from the agent".into()).unwrap();
+    wait_for("the offer", || {
+        server
+            .clipboard
+            .lock()
+            .unwrap()
+            .client_formats
+            .contains(&ironrdp_cliprdr::pdu::ClipboardFormatId::CF_UNICODETEXT)
+    })
+    .await;
+    server.clipboard.paste();
+    wait_for("the pasted text", || {
+        server.clipboard.lock().unwrap().received.as_deref() == Some("from the agent")
+    })
+    .await;
+
+    // Remote → agent.
+    let mut changes = hub.subscribe_remote_changes();
+    server.clipboard.offer("from the remote");
+    tokio::time::timeout(Duration::from_secs(10), changes.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hub.read().await.as_deref(), Ok("from the remote"));
 }

@@ -1,6 +1,7 @@
 //! rdpilot: a fast, sharp RDP client whose session an AI agent can drive over MCP.
 
 pub mod app;
+pub mod clipboard;
 pub mod display;
 pub mod framebuffer;
 pub mod input;
