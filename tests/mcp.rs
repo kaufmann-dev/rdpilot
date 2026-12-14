@@ -20,7 +20,7 @@ use rmcp::service::{RoleClient, RunningService};
 use serde_json::{Value, json};
 
 /// The 17 members of Claude's computer-use toolset and rdpilot's additions.
-const TOOLS: [&str; 20] = [
+const TOOLS: [&str; 21] = [
     "clipboard_read",
     "clipboard_write",
     "cursor_position",
@@ -34,6 +34,7 @@ const TOOLS: [&str; 20] = [
     "middle_click",
     "mouse_move",
     "right_click",
+    "run_powershell",
     "screenshot",
     "scroll",
     "status",
@@ -395,4 +396,110 @@ async fn without_a_running_app_the_agent_is_told_what_to_do() {
             .unwrap()
             .contains("not running")
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn powershell_runs_through_the_run_dialog_and_the_clipboard() {
+    let fixture = setup().await;
+    let server_clipboard = fixture.server.clipboard.clone();
+    let updates = fixture.server.updates.lock().unwrap().clone().unwrap();
+
+    // The test server plays Windows: Win+R opens a dialog (the screen changes), and after Enter
+    // "PowerShell" reads the script from the clipboard and answers on the clipboard.
+    let (keys_sender, keys) = std::sync::mpsc::channel::<Input>();
+    fixture.server.input_tap.lock().unwrap().replace(keys_sender);
+    let windows = std::thread::spawn(move || {
+        let mut typed = Vec::new();
+        let mut dialog_open = false;
+        while let Ok(event) = keys.recv_timeout(Duration::from_secs(10)) {
+            match event {
+                Input::Keyboard(KeyboardEvent::Pressed {
+                    code: 0x5B,
+                    extended: true,
+                    ..
+                }) => {}
+                Input::Keyboard(KeyboardEvent::Pressed { code: 0x13, .. }) if !dialog_open => {
+                    dialog_open = true;
+                    updates
+                        .send(DisplayUpdate::Bitmap(bitmap(10, 150, 120, 40, |_, _| {
+                            0x00_F0_F0_F0
+                        })))
+                        .unwrap();
+                }
+                Input::Keyboard(KeyboardEvent::UnicodePressed(unit)) => typed.push(unit),
+                Input::Keyboard(KeyboardEvent::Pressed { code: 0x1C, .. }) if dialog_open => break,
+                _ => {}
+            }
+        }
+        String::from_utf16(&typed).unwrap()
+    });
+
+    let call = {
+        let client = fixture.client.clone();
+        tokio::spawn(async move {
+            let arguments = json!({ "script": "Get-Date" });
+            let Value::Object(arguments) = arguments else {
+                unreachable!()
+            };
+            let result = client
+                .call_tool(CallToolRequestParams::new("run_powershell").with_arguments(arguments))
+                .await
+                .unwrap();
+            serde_json::to_value(result).unwrap()
+        })
+    };
+
+    let typed = tokio::task::spawn_blocking(move || windows.join().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(typed, rdpilot::powershell::BOOTSTRAP);
+
+    // "PowerShell" pastes the script and answers.
+    server_clipboard.paste();
+    let script = loop {
+        if let Some(text) = server_clipboard.lock().unwrap().received.clone() {
+            break text;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(script.contains("Get-Date"));
+    let id = script
+        .split("RDPILOT:")
+        .nth(1)
+        .unwrap()
+        .split(':')
+        .next()
+        .unwrap()
+        .to_owned();
+    server_clipboard.offer(&format!("RDPILOT:{id}:ok\r\nMonday, 14 December 2026\r\n"));
+
+    let result = tokio::time::timeout(Duration::from_secs(20), call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(result["isError"], json!(true), "{result}");
+    assert_eq!(result["content"][0]["text"], "Monday, 14 December 2026");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn powershell_types_nothing_when_the_run_dialog_does_not_open() {
+    let fixture = setup().await;
+    // This server ignores Win+R, as a computer with the Run dialog disabled would.
+    let result = fixture
+        .call(
+            "run_powershell",
+            json!({ "script": "Get-Date", "timeout_ms": 1000 }),
+        )
+        .await;
+    assert_eq!(result["isError"], json!(true));
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("did not open")
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let typed = std::iter::from_fn(|| fixture.server.input.try_recv().ok())
+        .any(|event| matches!(event, Input::Keyboard(KeyboardEvent::UnicodePressed(_))));
+    assert!(!typed, "the command was typed although no dialog opened");
 }

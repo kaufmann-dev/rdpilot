@@ -11,6 +11,7 @@ use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use crate::control::protocol::{Button, Point, Request, Response, ScrollDirection};
 use crate::input::{self, MouseButton, WHEEL_NOTCH};
 use crate::keymap::{Combination, Layout, Modifiers, Scancode, sc, type_events};
+use crate::powershell;
 use crate::screenshot::{self, CursorImage, ScreenshotLimits, ScreenshotSpace};
 use crate::session::{Pointer, Session, Status};
 
@@ -24,6 +25,8 @@ const HOVER: Duration = Duration::from_millis(30);
 const TYPE_CHUNK: usize = 64;
 /// Longest `wait` and `hold_key`.
 const MAX_WAIT: f64 = 300.0;
+/// How long the Run dialog may take to appear.
+const RUN_DIALOG_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Why an action stopped early.
 enum Stop {
@@ -414,10 +417,100 @@ impl Agent {
                 },
                 None => Response::error("Clipboard redirection is off."),
             },
-            Request::RunPowershell { .. } => {
-                Response::error("run_powershell is not available in this version.")
+            Request::RunPowershell { script, timeout_ms } => {
+                self.run_powershell(session, generation, layout, &script, timeout_ms)
+                    .await?
             }
         })
+    }
+
+    /// Starts PowerShell through the Run dialog with the script on the clipboard and waits for
+    /// its output on the clipboard.
+    async fn run_powershell(
+        &self,
+        session: &Session,
+        generation: u64,
+        layout: Layout,
+        script: &str,
+        timeout_ms: u64,
+    ) -> Result<Response, Stop> {
+        let Some(clipboard) = session
+            .clipboard
+            .as_ref()
+            .filter(|clipboard| clipboard.is_ready())
+        else {
+            return Ok(Response::error(
+                "run_powershell needs clipboard redirection, which this server does not allow. Use the screen instead.",
+            ));
+        };
+        let id = powershell::new_id();
+        if let Err(error) = clipboard.write(powershell::wrap(script, &id)) {
+            return Ok(Response::error(error.to_string()));
+        }
+        let mut changes = clipboard.subscribe_remote_changes();
+        changes.mark_unchanged();
+        {
+            let _busy = Busy::new(self);
+            self.send(session, generation, release_all()).await?;
+            let before = session.framebuffer.lock().frame();
+            let open_run = Combination::parse("super+r", layout).expect("a valid combination");
+            self.send(session, generation, open_run.tap_events())
+                .await?;
+            // Only type when something opened; otherwise the command could land in any window.
+            let opened = tokio::time::timeout(RUN_DIALOG_TIMEOUT, async {
+                while session.framebuffer.lock().changed_since(before).is_none() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .is_ok();
+            if !opened {
+                return Ok(Response::error(
+                    "The Run dialog (Win+R) did not open. It may be disabled on this computer, or the screen is locked. Use the screen instead.",
+                ));
+            }
+            session
+                .framebuffer
+                .wait_settled(
+                    Instant::now(),
+                    Duration::from_millis(200),
+                    Duration::from_secs(2),
+                )
+                .await;
+            self.send(session, generation, type_events(powershell::BOOTSTRAP))
+                .await?;
+            let enter = Combination::parse("Return", layout).expect("a valid key");
+            self.send(session, generation, enter.tap_events()).await?;
+        }
+
+        let timeout = Duration::from_millis(timeout_ms.clamp(1_000, 600_000));
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            self.check(generation)?;
+            let changed = tokio::time::timeout_at(deadline, changes.changed()).await;
+            match changed {
+                Err(_) => {
+                    return Ok(Response::error(format!(
+                        "No result from PowerShell after {} seconds. It may still be running, be blocked by policy, or the Run dialog did not accept the command. Take a screenshot to check.",
+                        timeout.as_secs()
+                    )));
+                }
+                Ok(Err(_)) => return Err(Stop::Closed),
+                Ok(Ok(())) => {}
+            }
+            // Someone else may have copied something meanwhile; only our marked result counts.
+            if let Ok(text) = clipboard.read().await
+                && let Some((outcome, output)) = powershell::parse(&text, &id)
+            {
+                return Ok(match outcome {
+                    powershell::Outcome::Ok => Response::text(output),
+                    powershell::Outcome::Exit(code) => {
+                        Response::text(format!("Exit code {code}\n{output}"))
+                    }
+                    powershell::Outcome::Error => Response::error(output),
+                });
+            }
+        }
     }
 
     async fn send(

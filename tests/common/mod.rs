@@ -101,10 +101,31 @@ pub enum Input {
     Mouse(MouseEvent),
 }
 
-struct InputHandler(std::sync::mpsc::Sender<Input>);
+/// Optionally receives a copy of the keyboard input as it arrives.
+pub type InputTap = Arc<Mutex<Option<std::sync::mpsc::Sender<Input>>>>;
+
+struct InputHandler(std::sync::mpsc::Sender<Input>, InputTap);
 
 impl RdpServerInputHandler for InputHandler {
     fn keyboard(&mut self, event: KeyboardEvent) {
+        if let Some(tap) = self.1.lock().unwrap().as_ref() {
+            let copy = match &event {
+                KeyboardEvent::Pressed {
+                    code,
+                    extended,
+                    extended1,
+                } => Some(KeyboardEvent::Pressed {
+                    code: *code,
+                    extended: *extended,
+                    extended1: *extended1,
+                }),
+                KeyboardEvent::UnicodePressed(unit) => Some(KeyboardEvent::UnicodePressed(*unit)),
+                _ => None,
+            };
+            if let Some(copy) = copy {
+                let _ = tap.send(Input::Keyboard(copy));
+            }
+        }
         let _ = self.0.send(Input::Keyboard(event));
     }
 
@@ -237,6 +258,7 @@ pub struct Server {
     pub updates: UpdateSlot,
     pub input: std::sync::mpsc::Receiver<Input>,
     pub clipboard: ServerClipboard,
+    pub input_tap: InputTap,
     _certificates: tempfile::TempDir,
 }
 
@@ -270,6 +292,8 @@ pub fn start_server() -> Server {
     let port = free_port();
     let updates: UpdateSlot = Arc::default();
     let (input_sender, input) = std::sync::mpsc::channel();
+    let input_tap = InputTap::default();
+    let handler = InputHandler(input_sender, Arc::clone(&input_tap));
     let clipboard = ServerClipboard::default();
     let clipboard_factory = ClipboardFactory(clipboard.clone());
     let display = Display {
@@ -286,7 +310,7 @@ pub fn start_server() -> Server {
             let mut server = RdpServer::builder()
                 .with_addr(([127, 0, 0, 1], port))
                 .with_tls(acceptor)
-                .with_input_handler(InputHandler(input_sender))
+                .with_input_handler(handler)
                 .with_display_handler(display)
                 // Plain bitmaps are lossless, so the picture can be compared exactly.
                 .with_bitmap_codecs(BitmapCodecs(Vec::new()))
@@ -308,6 +332,7 @@ pub fn start_server() -> Server {
         updates,
         input,
         clipboard,
+        input_tap,
         _certificates: certificates,
     }
 }
