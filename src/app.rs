@@ -134,16 +134,17 @@ enum Action {
 }
 
 impl App {
+    /// `store` holds the saved connections; `None` keeps them in memory only.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         runtime: tokio::runtime::Handle,
+        store: Option<Store>,
     ) -> Result<Self, String> {
         theme::apply(&cc.egui_ctx);
         let render_state = cc
             .wgpu_render_state
             .clone()
             .ok_or("the graphics driver did not provide a wgpu device")?;
-        let store = Store::default_location();
         let (profiles, notice) = match store.as_ref().map(Store::profiles) {
             Some(Ok(profiles)) => (profiles, None),
             Some(Err(error)) => (Vec::new(), Some(error.to_string())),
@@ -162,6 +163,11 @@ impl App {
             prompt: None,
             active: None,
         })
+    }
+
+    /// The open connection, if any.
+    pub fn session(&self) -> Option<&Arc<Session>> {
+        self.active.as_ref().map(|active| &active.session)
     }
 
     fn save_profiles(&mut self) {
@@ -428,29 +434,23 @@ impl App {
                 .num_columns(2)
                 .spacing(vec2(theme::SPACING_LG, theme::SPACING))
                 .show(ui, |ui| {
-                    let wide = |ui: &mut egui::Ui, text: &mut String, hint: &str, password: bool| {
+                    let field = |ui: &mut egui::Ui, label: &str, text: &mut String, hint: &str, password: bool| {
+                        let label = ui.label(label);
                         ui.add(
                             egui::TextEdit::singleline(text)
                                 .hint_text(hint)
                                 .password(password)
                                 .desired_width(260.0),
                         )
+                        .labelled_by(label.id);
+                        ui.end_row();
                     };
-                    ui.label("Name");
-                    wide(ui, &mut editor.profile.name, "Work PC", false);
-                    ui.end_row();
-                    ui.label("Server");
-                    wide(ui, &mut editor.server, "pc.example.com or pc:3389", false);
-                    ui.end_row();
-                    ui.label("Domain");
-                    wide(ui, &mut editor.profile.domain, "optional", false);
-                    ui.end_row();
-                    ui.label("User name");
-                    wide(ui, &mut editor.profile.username, "", false);
-                    ui.end_row();
-                    ui.label("Password");
-                    wide(ui, &mut editor.password, if editor.is_new { "" } else { "unchanged" }, true);
-                    ui.end_row();
+                    field(ui, "Name", &mut editor.profile.name, "Work PC", false);
+                    field(ui, "Server", &mut editor.server, "pc.example.com or pc:3389", false);
+                    field(ui, "Domain", &mut editor.profile.domain, "optional", false);
+                    field(ui, "User name", &mut editor.profile.username, "", false);
+                    let hint = if editor.is_new { "" } else { "unchanged" };
+                    field(ui, "Password", &mut editor.password, hint, true);
                     ui.label("");
                     ui.checkbox(&mut editor.profile.remember_password, "Remember password in the system keychain");
                     ui.end_row();
@@ -460,7 +460,7 @@ impl App {
                         ui.radio_value(&mut editor.profile.security, Security::Tls, "TLS");
                     });
                     ui.end_row();
-                    ui.label("Keyboard");
+                    let keyboard = ui.label("Keyboard");
                     let current = LAYOUTS
                         .iter()
                         .find(|(id, _)| *id == editor.profile.keyboard_layout)
@@ -472,7 +472,9 @@ impl App {
                             for (id, name) in LAYOUTS {
                                 ui.selectable_value(&mut editor.profile.keyboard_layout, id, name);
                             }
-                        });
+                        })
+                        .response
+                        .labelled_by(keyboard.id);
                     ui.end_row();
                 });
             ui.label(
@@ -537,12 +539,14 @@ impl App {
                     .strong(),
             );
             ui.add_space(theme::SPACING);
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut prompt.password)
-                    .password(true)
-                    .hint_text("Password")
-                    .desired_width(f32::INFINITY),
-            );
+            let label = ui.label("Password");
+            let field = ui
+                .add(
+                    egui::TextEdit::singleline(&mut prompt.password)
+                        .password(true)
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(label.id);
             field.request_focus();
             if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 connect = true;

@@ -65,9 +65,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "rdpilot",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(App::new(cc, handle).map_err(
-                |e| -> Box<dyn std::error::Error + Send + Sync> { e.into() },
-            )?))
+            Ok(Box::new(
+                App::new(cc, handle, rdpilot::profile::Store::default_location())
+                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?,
+            ))
         }),
     );
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));

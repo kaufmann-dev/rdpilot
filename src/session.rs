@@ -10,6 +10,7 @@ use ironrdp_client::rdp::{
 };
 use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
+use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_pdu::rdp::client_info::PerformanceFlags;
 use smallvec::SmallVec;
 use tokio::runtime::Handle;
@@ -268,6 +269,28 @@ fn client_name() -> String {
     }
 }
 
+fn client_build() -> u32 {
+    let mut parts = env!("CARGO_PKG_VERSION")
+        .split('.')
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let (major, minor, patch) = (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    );
+    major * 100 + minor * 10 + patch
+}
+
+fn platform() -> MajorPlatformType {
+    if cfg!(windows) {
+        MajorPlatformType::WINDOWS
+    } else if cfg!(target_os = "macos") {
+        MajorPlatformType::MACINTOSH
+    } else {
+        MajorPlatformType::UNIX
+    }
+}
+
 fn build_config(
     config: &SessionConfig,
     seen_certificate: Arc<Mutex<Option<String>>>,
@@ -291,6 +314,10 @@ fn build_config(
         .with_username(profile.username.clone())
         .with_password(config.password.clone())
         .with_client_name(client_name())
+        .with_client_build(client_build())
+        // FreeRDP and IronRDP send the path of mstsc's control the same way.
+        .with_client_dir(r"C:\Windows\System32\mstscax.dll")
+        .with_platform(platform())
         .with_keyboard_layout(profile.keyboard_layout)
         .with_desktop_width(layout.width)
         .with_desktop_height(layout.height)
