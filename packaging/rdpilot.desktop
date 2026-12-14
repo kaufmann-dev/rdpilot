@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=RDPilot
+GenericName=Remote Desktop Client
+Comment=Fast, sharp RDP client with a built-in MCP server for AI agents
+Exec=rdpilot
+Icon=rdpilot
+Categories=Network;RemoteAccess;
+Keywords=RDP;Remote Desktop;Windows;MCP;
+Terminal=false
+StartupWMClass=rdpilot
