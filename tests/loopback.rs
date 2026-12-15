@@ -15,7 +15,7 @@ use rdpilot::framebuffer::Rect;
 use rdpilot::input::{self, MouseButton};
 use rdpilot::keymap::{Combination, Layout, type_events};
 use rdpilot::profile::{Profile, Security};
-use rdpilot::session::{Session, SessionConfig, Status};
+use rdpilot::session::{ClipboardMode, Session, SessionConfig, Status};
 
 async fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -180,7 +180,7 @@ async fn wrong_password_is_refused() {
             password: "wrong".into(),
             layout: DesktopLayout::for_window(u32::from(WIDTH), u32::from(HEIGHT), 1.0),
             accepted_certificate: Some(server.fingerprint.clone()),
-            clipboard: false,
+            clipboard: ClipboardMode::Off,
             shared_folder: None,
         },
         || {},
@@ -197,7 +197,11 @@ async fn wrong_password_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_reads_and_writes_the_remote_clipboard() {
     let server = start_server();
-    let session = connect_with(&server, Some(server.fingerprint.clone()), true);
+    let session = connect_with(
+        &server,
+        Some(server.fingerprint.clone()),
+        ClipboardMode::Agent,
+    );
     let hub = session
         .clipboard
         .clone()
@@ -246,7 +250,7 @@ async fn shared_folder_is_offered_without_breaking_the_connection() {
             password: "secret".into(),
             layout: DesktopLayout::for_window(u32::from(WIDTH), u32::from(HEIGHT), 1.0),
             accepted_certificate: Some(server.fingerprint.clone()),
-            clipboard: false,
+            clipboard: ClipboardMode::Off,
             shared_folder: Some(folder.path().to_owned()),
         },
         || {},

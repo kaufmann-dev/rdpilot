@@ -19,7 +19,7 @@ use crate::input::{self, HeldKeys, MouseButton, WheelAccumulator};
 use crate::keymap::{Combination, Layout};
 use crate::profile::{Profile, Security, Store, format_fingerprint};
 use crate::render::DesktopTexture;
-use crate::session::{Pointer, Session, SessionConfig, Status};
+use crate::session::{ClipboardMode, Pointer, Session, SessionConfig, Status};
 use crate::theme;
 
 /// Keyboard layouts offered in the connection form.
@@ -259,7 +259,7 @@ impl App {
                 password: password.clone(),
                 layout,
                 accepted_certificate: accepted,
-                clipboard: true,
+                clipboard: ClipboardMode::System,
                 shared_folder,
             },
             move || repaint_ctx.request_repaint(),

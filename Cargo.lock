@@ -5143,6 +5143,7 @@ dependencies = [
  "ironrdp-server",
  "ironrdp-tls",
  "keyring",
+ "objc2 0.6.5",
  "png",
  "rcgen",
  "resvg",

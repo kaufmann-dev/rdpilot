@@ -21,7 +21,7 @@ use ironrdp_server::{
 };
 use rdpilot::display::DesktopLayout;
 use rdpilot::profile::{Profile, Security, fingerprint};
-use rdpilot::session::{Session, SessionConfig};
+use rdpilot::session::{ClipboardMode, Session, SessionConfig};
 use tokio::sync::mpsc;
 
 pub const WIDTH: u16 = 320;
@@ -352,10 +352,14 @@ pub fn profile(server: &Server) -> Profile {
 }
 
 pub fn connect(server: &Server, accepted: Option<String>) -> Arc<Session> {
-    connect_with(server, accepted, false)
+    connect_with(server, accepted, ClipboardMode::Off)
 }
 
-pub fn connect_with(server: &Server, accepted: Option<String>, clipboard: bool) -> Arc<Session> {
+pub fn connect_with(
+    server: &Server,
+    accepted: Option<String>,
+    clipboard: ClipboardMode,
+) -> Arc<Session> {
     let profile = profile(server);
     Session::start(
         &tokio::runtime::Handle::current(),

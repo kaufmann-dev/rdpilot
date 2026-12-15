@@ -33,11 +33,21 @@ pub struct SessionConfig {
     pub layout: DesktopLayout,
     /// Certificate fingerprint accepted for this server (pinned or trusted once).
     pub accepted_certificate: Option<String>,
-    /// Redirect the clipboard. Must then be called on the UI thread, which owns the system
-    /// clipboard.
-    pub clipboard: bool,
+    pub clipboard: ClipboardMode,
     /// Local folder shown to the remote computer as `\\tsclient\rdpilot`.
     pub shared_folder: Option<std::path::PathBuf>,
+}
+
+/// Which side of this computer the remote clipboard is connected to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardMode {
+    /// No clipboard redirection.
+    Off,
+    /// Only the agent reads and writes the remote clipboard.
+    Agent,
+    /// The agent and this computer's clipboard. Start the session on the UI thread then: it
+    /// owns the system clipboard.
+    System,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,9 +164,13 @@ impl Session {
                 let mut client = RdpClient::new(rdp_config, output_sender)
                     .with_desktop_updates()
                     .with_auto_reconnect(5);
-                if config.clipboard {
+                if config.clipboard != ClipboardMode::Off {
                     let clipboard = ClipboardHub::new(client.input_sender());
-                    let (system, factory) = NativeClipboard::create(clipboard.native_proxy());
+                    let (system, factory) = if config.clipboard == ClipboardMode::System {
+                        NativeClipboard::create(clipboard.native_proxy())
+                    } else {
+                        (None, NativeClipboard::none())
+                    };
                     let stub = system.is_none();
                     client = client.with_cliprdr_backend_factory(clipboard.factory(factory, stub));
                     native = system;
@@ -369,7 +383,7 @@ fn build_config(
         .with_pointer_software_rendering(false)
         .with_certificate_validation(ironrdp_tls::CertificateValidation::Strict)
         .with_certificate_validation_callback(callback)
-        .with_clipboard(if config.clipboard {
+        .with_clipboard(if config.clipboard != ClipboardMode::Off {
             ClipboardType::Enable
         } else {
             ClipboardType::Disable

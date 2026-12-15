@@ -396,23 +396,29 @@ impl NativeClipboard {
             })
             .map_err(|error| error.to_string());
         #[cfg(target_os = "macos")]
-        let created = ironrdp_cliprdr_native::MacClipboard::new(proxy)
-            .map(|inner| {
-                let factory = inner.backend_factory();
-                (Self { inner }, factory)
-            })
-            .map_err(|error| error.to_string());
+        let created = if objc2::MainThreadMarker::new().is_some() {
+            ironrdp_cliprdr_native::MacClipboard::new(proxy)
+                .map(|inner| {
+                    let factory = inner.backend_factory();
+                    (Self { inner }, factory)
+                })
+                .map_err(|error| error.to_string())
+        } else {
+            Err("the system clipboard is only reachable from the main thread".to_owned())
+        };
 
         match created {
             Ok((native, factory)) => (Some(native), factory),
             Err(error) => {
                 tracing::warn!(%error, "the system clipboard is not available; only the agent can use the remote clipboard");
-                (
-                    None,
-                    ironrdp_cliprdr_native::StubClipboard::new().backend_factory(),
-                )
+                (None, Self::none())
             }
         }
+    }
+
+    /// The backend factory without a system clipboard: only the agent uses the remote one.
+    pub fn none() -> Box<dyn CliprdrBackendFactory + Send> {
+        ironrdp_cliprdr_native::StubClipboard::new().backend_factory()
     }
 
     /// Lets the platform clipboard do its work; call every frame. Returns how soon to call

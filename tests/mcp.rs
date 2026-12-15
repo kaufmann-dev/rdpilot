@@ -13,7 +13,7 @@ use rdpilot::agent::Agent;
 use rdpilot::control::{self, endpoint::Endpoint};
 use rdpilot::mcp::Bridge;
 use rdpilot::screenshot::ScreenshotLimits;
-use rdpilot::session::Session;
+use rdpilot::session::{ClipboardMode, Session};
 use rmcp::ServiceExt as _;
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::{RoleClient, RunningService};
@@ -78,7 +78,11 @@ fn rand_suffix() -> u128 {
 
 async fn setup() -> Fixture {
     let server = start_server();
-    let session = connect_with(&server, Some(server.fingerprint.clone()), true);
+    let session = connect_with(
+        &server,
+        Some(server.fingerprint.clone()),
+        ClipboardMode::Agent,
+    );
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while !(session.status().is_connected()
         && session.framebuffer.lock().frame() > 0
