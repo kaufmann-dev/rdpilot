@@ -453,16 +453,6 @@ impl App {
             .show_separator_line(true)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let hint = if self.profiles.is_empty() {
-                        format!("Remote Desktop with Claude  ·  {new_shortcut}: new connection")
-                    } else {
-                        format!("Click a connection to connect  ·  {new_shortcut}: new connection")
-                    };
-                    ui.add(
-                        egui::Label::new(RichText::new(hint).size(11.5).color(theme::MUTED))
-                            .truncate(),
-                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         match &self.control {
@@ -489,6 +479,21 @@ impl App {
                             }
                             ui::status_pill(ui, Severity::Warning, &notice);
                         }
+                        let hint = if self.profiles.is_empty() {
+                            format!("Remote Desktop with Claude  ·  {new_shortcut}: new connection")
+                        } else {
+                            format!(
+                                "Click a connection to connect  ·  {new_shortcut}: new connection"
+                            )
+                        };
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(hint).size(11.5).color(theme::MUTED),
+                                )
+                                .truncate(),
+                            );
+                        });
                     });
                 });
             });
@@ -619,20 +624,23 @@ impl App {
             let field =
                 |ui: &mut egui::Ui, label: &str, text: &mut String, hint: &str, password: bool| {
                     let label = ui.label(RichText::new(label).color(theme::TEXT_SECONDARY));
-                    ui.add(
-                        egui::TextEdit::singleline(text)
-                            .hint_text(hint)
-                            .password(password)
-                            .desired_width(290.0),
-                    )
-                    .labelled_by(label.id);
+                    let edit = ui
+                        .add(
+                            egui::TextEdit::singleline(text)
+                                .hint_text(hint)
+                                .password(password)
+                                .desired_width(290.0),
+                        )
+                        .labelled_by(label.id);
                     ui.end_row();
+                    edit.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter))
                 };
 
+            let mut enter = false;
             ui::section_label(ui, "SERVER");
             grid("editor_server").show(ui, |ui| {
-                field(ui, "Name", &mut editor.profile.name, "Work PC", false);
-                field(
+                enter |= field(ui, "Name", &mut editor.profile.name, "Work PC", false);
+                enter |= field(
                     ui,
                     "Server",
                     &mut editor.server,
@@ -644,14 +652,14 @@ impl App {
 
             ui::section_label(ui, "SIGN-IN");
             grid("editor_sign_in").show(ui, |ui| {
-                field(ui, "Domain", &mut editor.profile.domain, "optional", false);
-                field(ui, "User name", &mut editor.profile.username, "", false);
+                enter |= field(ui, "Domain", &mut editor.profile.domain, "optional", false);
+                enter |= field(ui, "User name", &mut editor.profile.username, "", false);
                 let hint = if editor.has_saved_password {
                     "unchanged"
                 } else {
                     ""
                 };
-                field(ui, "Password", &mut editor.password, hint, true);
+                enter |= field(ui, "Password", &mut editor.password, hint, true);
                 ui.label("");
                 ui.checkbox(
                     &mut editor.profile.remember_password,
@@ -728,19 +736,27 @@ impl App {
                 ui.add_space(theme::SPACING);
                 ui::error_box(ui, error);
             }
-            // Enter saves.
-            ui.input(|input| input.key_pressed(Key::Enter))
+            enter
         });
-        if response.clicked == Some(1) || response.inner {
-            match editor.apply_server() {
-                Ok(()) => {
-                    let editor = self.editor.take().expect("editor is open");
-                    self.store_editor(editor);
-                }
-                Err(error) => editor.error = Some(error),
+        match response.clicked {
+            Some(1) => {}
+            Some(_) => {
+                self.editor = None;
+                return;
             }
-        } else if response.clicked.is_some() || response.dismissed {
-            self.editor = None;
+            None if response.inner => {}
+            None if response.dismissed => {
+                self.editor = None;
+                return;
+            }
+            None => return,
+        }
+        match editor.apply_server() {
+            Ok(()) => {
+                let editor = self.editor.take().expect("editor is open");
+                self.store_editor(editor);
+            }
+            Err(error) => editor.error = Some(error),
         }
     }
 
@@ -786,12 +802,18 @@ impl App {
             ui.checkbox(&mut prompt.remember, "Remember password");
             enter
         });
-        let connect = response.clicked == Some(1) || response.inner;
-        if !connect {
-            if response.clicked.is_some() || response.dismissed {
+        match response.clicked {
+            Some(1) => {}
+            Some(_) => {
                 self.prompt = None;
+                return;
             }
-            return;
+            None if response.inner => {}
+            None if response.dismissed => {
+                self.prompt = None;
+                return;
+            }
+            None => return,
         }
         let prompt = self.prompt.take().expect("prompt is open");
         let mut profile = prompt.profile;
@@ -1634,6 +1656,12 @@ fn claude_bridge_path() -> std::path::PathBuf {
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         if self.modal_open() {
+            if let Some(active) = self.active.as_mut() {
+                let release = active.release_everything();
+                if !release.is_empty() {
+                    active.session.try_send(release);
+                }
+            }
             return;
         }
         // While the agent sends input, the human's new input is not forwarded; releases still

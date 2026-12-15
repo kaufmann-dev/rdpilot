@@ -147,9 +147,10 @@ impl Agent {
         self.busy.load(Ordering::SeqCst)
     }
 
-    /// Whether the agent acted within `within`.
+    /// Whether the agent is enabled and acted within `within`.
     pub fn active_within(&self, within: Duration) -> bool {
-        self.is_busy() || lock(&self.last_action).is_some_and(|at| at.elapsed() < within)
+        self.is_enabled()
+            && (self.is_busy() || lock(&self.last_action).is_some_and(|at| at.elapsed() < within))
     }
 
     fn last_action(&self) -> Instant {
@@ -288,22 +289,30 @@ impl Agent {
                     vec![input::mouse_button(MouseButton::Left, true, fx, fy)],
                 )
                 .await?;
-                const STEPS: u32 = 12;
-                for step in 1..=STEPS {
-                    let x = lerp(from.0, to.0, step, STEPS);
-                    let y = lerp(from.1, to.1, step, STEPS);
-                    tokio::time::sleep(Duration::from_millis(15)).await;
-                    self.move_to(session, generation, x, y).await?;
-                }
-                let (tx, ty) = (to.0 as u16, to.1 as u16);
-                self.send(
-                    session,
-                    generation,
-                    vec![input::mouse_button(MouseButton::Left, false, tx, ty)],
-                )
-                .await?;
-                self.press_modifiers(session, generation, modifiers, false)
+                let dragged: Result<(), Stop> = async {
+                    const STEPS: u32 = 12;
+                    for step in 1..=STEPS {
+                        let x = lerp(from.0, to.0, step, STEPS);
+                        let y = lerp(from.1, to.1, step, STEPS);
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        self.move_to(session, generation, x, y).await?;
+                    }
+                    let (tx, ty) = (to.0 as u16, to.1 as u16);
+                    self.send(
+                        session,
+                        generation,
+                        vec![input::mouse_button(MouseButton::Left, false, tx, ty)],
+                    )
                     .await?;
+                    self.press_modifiers(session, generation, modifiers, false)
+                        .await
+                }
+                .await;
+                if let Err(stop) = dragged {
+                    let (x, y) = session.state().pointer_position.unwrap_or((fx, fy));
+                    session.try_send(vec![input::mouse_button(MouseButton::Left, false, x, y)]);
+                    return Err(stop);
+                }
                 Response::text("OK")
             }
             Request::MouseMove { limits, coordinate } => {
@@ -465,8 +474,10 @@ impl Agent {
                 .await?;
             // Only type when something dialog-sized opened; otherwise the command could land in
             // any window.
-            let opened = tokio::time::timeout(RUN_DIALOG_TIMEOUT, async {
-                while !session
+            let deadline = Instant::now() + RUN_DIALOG_TIMEOUT;
+            let opened = loop {
+                self.check(generation)?;
+                if session
                     .framebuffer
                     .lock()
                     .changed_since(before)
@@ -474,11 +485,13 @@ impl Agent {
                         rect.width >= RUN_DIALOG_MIN.0 && rect.height >= RUN_DIALOG_MIN.1
                     })
                 {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    break true;
                 }
-            })
-            .await
-            .is_ok();
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            };
             if !opened {
                 return Ok(Response::error(
                     "The Run dialog (Win+R) did not open. It may be disabled on this computer, or the screen is locked. Use the screen instead.",

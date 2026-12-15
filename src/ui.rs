@@ -712,8 +712,10 @@ pub enum RowAction {
 /// A saved connection: clicking the row connects; edit and delete sit on the right.
 pub fn connection_row(ui: &mut Ui, name: &str, detail: &str, badge: &str) -> Option<RowAction> {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
-    // The row is the connect button; its name is announced with it.
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Connect"));
+    // The row is the connect button; include the connection's name so rows can be told apart.
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Connect {name}"))
+    });
     let hovered = ui.rect_contains_pointer(rect);
     let (fill, border, title_color, detail_color) = if hovered {
         (

@@ -65,13 +65,15 @@ fn connect_through_ui(pixels_per_point: f32) -> Fixture {
     harness.run();
     picture(&mut harness, &format!("start-{pixels_per_point}x.png"));
 
-    harness.get_by_label("Connect").click();
+    harness
+        .get_by_label(&format!("Connect {}", saved.display_name()))
+        .click();
     harness.run();
     harness.get_by_label(&format!("Connect to {}", saved.display_name()));
     picture(&mut harness, &format!("password-{pixels_per_point}x.png"));
     harness.event(Event::Text("secret".into()));
     harness.run();
-    harness.get_all_by_label("Connect").last().unwrap().click();
+    harness.get_by_label("Connect").click();
     // A spinner shows while connecting, so the UI never settles: step instead of run.
     harness.step();
 
@@ -232,11 +234,13 @@ fn an_unknown_certificate_is_trusted_from_its_card() {
     store.save_profiles(std::slice::from_ref(&saved)).unwrap();
     let (_runtime, mut harness) = start_app(1.0, store.clone());
     harness.run();
-    harness.get_by_label("Connect").click();
+    harness
+        .get_by_label(&format!("Connect {}", saved.display_name()))
+        .click();
     harness.run();
     harness.event(Event::Text("secret".into()));
     harness.run();
-    harness.get_all_by_label("Connect").last().unwrap().click();
+    harness.get_by_label("Connect").click();
 
     let deadline = Instant::now() + Duration::from_secs(20);
     while harness
@@ -266,6 +270,52 @@ fn an_unknown_certificate_is_trusted_from_its_card() {
         store.pinned_certificate(&saved.endpoint()),
         Some(server.fingerprint.clone())
     );
+    std::mem::forget(server);
+}
+
+#[test]
+fn a_changed_certificate_is_shown_as_a_warning() {
+    let server = start_server();
+    let settings = tempfile::tempdir().unwrap();
+    let store = Store::at(settings.path());
+    let saved = profile(&server);
+    store.save_profiles(std::slice::from_ref(&saved)).unwrap();
+    let old_pin = "00".repeat(32);
+    store.pin_certificate(&saved.endpoint(), &old_pin).unwrap();
+    let (_runtime, mut harness) = start_app(1.0, store.clone());
+    harness.run();
+    harness
+        .get_by_label(&format!("Connect {}", saved.display_name()))
+        .click();
+    harness.run();
+    harness.event(Event::Text("secret".into()));
+    harness.run();
+    harness.get_by_label("Connect").click();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while harness
+        .query_by_label("Server certificate changed")
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the changed certificate was never flagged"
+        );
+        harness.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    harness.run_steps(2);
+    picture(&mut harness, "certificate-changed.png");
+    harness.get_by_label("Cancel").click();
+    while harness.state().session().is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "cancelling did not close the session"
+        );
+        harness.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(store.pinned_certificate(&saved.endpoint()), Some(old_pin));
     std::mem::forget(server);
 }
 
