@@ -115,9 +115,12 @@ jobs:
           cargo build --locked --release --target aarch64-apple-darwin --bins
           cargo build --locked --release --target x86_64-apple-darwin --bins
           mkdir -p target/release
+          # lipo produces unsigned universal binaries; pre-sign both so codesign accepts
+          # sibling executables in Contents/MacOS/ regardless of cargo-packager's walk order.
           for bin in rdpilot rdpilot-mcp; do
             lipo -create -output "target/release/$bin" \
               "target/aarch64-apple-darwin/release/$bin" "target/x86_64-apple-darwin/release/$bin"
+            codesign --force -s - --options runtime "target/release/$bin"
           done
       - run: cargo install cargo-packager --version 0.11.8 --locked
       - name: Build the disk image
