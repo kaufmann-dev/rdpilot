@@ -150,10 +150,12 @@ impl ClipboardHub {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
+        // However this read ends (answer, timeout, cancellation), it stops waiting, so a late
+        // answer goes to the system clipboard and the next read can ask again.
+        let _waiting = AgentWaiting(self);
         if !self.sink.send(ClipboardMessage::SendInitiatePaste(
             ClipboardFormatId::CF_UNICODETEXT,
         )) {
-            self.lock().agent_waiting = None;
             return Err(ClipboardError::Closed);
         }
         match tokio::time::timeout_at(deadline, receiver).await {
@@ -182,6 +184,15 @@ impl ClipboardHub {
             native,
             stub,
         })
+    }
+}
+
+/// Clears the agent's outstanding request when dropped.
+struct AgentWaiting<'a>(&'a ClipboardHub);
+
+impl Drop for AgentWaiting<'_> {
+    fn drop(&mut self) {
+        self.0.lock().agent_waiting = None;
     }
 }
 
@@ -250,7 +261,14 @@ impl CliprdrBackend for MuxBackend {
     }
 
     fn on_ready(&mut self) {
-        self.hub.lock().ready = true;
+        {
+            // After a reconnect the channel starts over: nothing is waiting for an answer.
+            let mut state = self.hub.lock();
+            state.ready = true;
+            state.native_waiting = false;
+            state.agent_waiting = None;
+            state.remote_formats.clear();
+        }
         self.native.on_ready();
     }
 
@@ -518,6 +536,34 @@ mod tests {
         }
         backend.on_format_data_response(FormatDataResponse::new_unicode_string("from remote"));
         assert_eq!(reader.await.unwrap(), Ok("from remote".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_read_does_not_block_the_next_one() {
+        let (hub, mut backend, recorder) = setup();
+        backend.on_remote_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]);
+        let read = || {
+            let hub = Arc::clone(&hub);
+            tokio::spawn(async move { hub.read().await })
+        };
+        let first = read();
+        while sent(&recorder).is_empty() {
+            tokio::task::yield_now().await;
+        }
+        first.abort();
+        let _ = first.await;
+        assert!(hub.lock().agent_waiting.is_none());
+        // The next read asks the remote again at once instead of waiting for the old answer.
+        let second = read();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while sent(&recorder).is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the second read asks without waiting for the first one's answer");
+        backend.on_format_data_response(FormatDataResponse::new_unicode_string("again"));
+        assert_eq!(second.await.unwrap(), Ok("again".to_owned()));
     }
 
     #[test]

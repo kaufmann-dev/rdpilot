@@ -203,6 +203,8 @@ pub enum ScreenshotError {
     Resize(String),
     #[error("could not encode the picture: {0}")]
     Encode(#[from] png::EncodingError),
+    #[error("the screenshot failed: {0}")]
+    Failed(String),
 }
 
 /// A finished screenshot.
@@ -213,24 +215,38 @@ pub struct Screenshot {
     pub height: u32,
 }
 
-/// Renders `region` (desktop pixels, `None` for everything) into a PNG of at most
-/// `max_width` × `max_height`, keeping the aspect ratio. With `upscale`, smaller regions are
-/// enlarged to fill that box, as `zoom` does.
+/// The pixels a screenshot shows, copied out of the framebuffer so that the slow part runs
+/// without holding its lock.
+#[derive(Debug)]
+pub struct Capture {
+    pixels: Vec<u32>,
+    region: Rect,
+}
+
+impl Capture {
+    /// Copies `region` (desktop pixels, `None` for everything).
+    pub fn take(framebuffer: &Framebuffer, region: Option<Rect>) -> Result<Self, ScreenshotError> {
+        if framebuffer.width() == 0 || framebuffer.height() == 0 {
+            return Err(ScreenshotError::NoPicture);
+        }
+        let region = region.unwrap_or(Rect::new(0, 0, framebuffer.width(), framebuffer.height()));
+        let (pixels, region) = framebuffer
+            .copy_region(region)
+            .ok_or(ScreenshotError::EmptyRegion)?;
+        Ok(Self { pixels, region })
+    }
+}
+
+/// Renders a capture into a PNG of at most `max_width` × `max_height`, keeping the aspect
+/// ratio. With `upscale`, smaller regions are enlarged to fill that box, as `zoom` does.
 pub fn render(
-    framebuffer: &Framebuffer,
-    region: Option<Rect>,
+    capture: Capture,
     cursor: Option<(&CursorImage, u32, u32)>,
     max_width: u32,
     max_height: u32,
     upscale: bool,
 ) -> Result<Screenshot, ScreenshotError> {
-    if framebuffer.width() == 0 || framebuffer.height() == 0 {
-        return Err(ScreenshotError::NoPicture);
-    }
-    let region = region.unwrap_or(Rect::new(0, 0, framebuffer.width(), framebuffer.height()));
-    let (pixels, region) = framebuffer
-        .copy_region(region)
-        .ok_or(ScreenshotError::EmptyRegion)?;
+    let Capture { pixels, region } = capture;
     let mut rgb = to_rgb(&pixels);
     if let Some((image, x, y)) = cursor {
         draw_cursor(&mut rgb, region, image, x, y);
@@ -394,10 +410,12 @@ mod tests {
                 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255,
             ],
         };
-        let shot = render(&fb, None, Some((&cursor, 10, 10)), 200, 100, false).unwrap();
+        let capture = Capture::take(&fb, None).unwrap();
+        let shot = render(capture, Some((&cursor, 10, 10)), 200, 100, false).unwrap();
         assert_eq!((shot.width, shot.height), (200, 100));
         assert_eq!(&shot.png[1..4], b"PNG");
-        let zoom = render(&fb, Some(Rect::new(0, 0, 10, 10)), None, 200, 100, true).unwrap();
+        let capture = Capture::take(&fb, Some(Rect::new(0, 0, 10, 10))).unwrap();
+        let zoom = render(capture, None, 200, 100, true).unwrap();
         assert_eq!((zoom.width, zoom.height), (100, 100));
     }
 

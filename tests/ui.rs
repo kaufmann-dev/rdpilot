@@ -7,10 +7,10 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{HEIGHT, WIDTH, pattern, profile, start_server};
-use egui::{Event, vec2};
+use egui::{Event, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 use rdpilot::app::App;
-use rdpilot::profile::Store;
+use rdpilot::profile::{Profile, Store};
 
 /// Window size in device pixels; larger than the test server's fixed desktop, which is then
 /// shown 1:1 in the middle.
@@ -40,6 +40,17 @@ fn start_app(
     (runtime, harness)
 }
 
+/// Saves what the window looks like to `RDPILOT_PICTURES`, if set.
+fn picture(harness: &mut Harness<'_, App>, name: &str) {
+    if let Some(folder) = std::env::var_os("RDPILOT_PICTURES") {
+        harness
+            .render()
+            .unwrap()
+            .save(std::path::Path::new(&folder).join(name))
+            .unwrap();
+    }
+}
+
 /// Opens the saved connection through the start screen and the password dialog.
 fn connect_through_ui(pixels_per_point: f32) -> Fixture {
     let server = start_server();
@@ -52,10 +63,12 @@ fn connect_through_ui(pixels_per_point: f32) -> Fixture {
         .unwrap();
     let (runtime, mut harness) = start_app(pixels_per_point, store);
     harness.run();
+    picture(&mut harness, &format!("start-{pixels_per_point}x.png"));
 
     harness.get_by_label("Connect").click();
     harness.run();
     harness.get_by_label(&format!("Connect to {}", saved.display_name()));
+    picture(&mut harness, &format!("password-{pixels_per_point}x.png"));
     harness.event(Event::Text("secret".into()));
     harness.run();
     harness.get_all_by_label("Connect").last().unwrap().click();
@@ -152,6 +165,7 @@ fn start_screen_offers_a_new_connection() {
     let (_runtime, mut harness) = start_app(1.0, Store::at(settings.path()));
     harness.run();
     harness.get_by_label("No connections yet");
+    picture(&mut harness, "empty.png");
     harness
         .get_all_by_label("New connection")
         .next()
@@ -159,7 +173,118 @@ fn start_screen_offers_a_new_connection() {
         .click();
     harness.run();
     harness.get_by_label("Save");
-    harness.get_by_label("TLS");
+    harness.get_by_label("TLS").click();
+    harness.run();
+    // Choosing TLS keeps the form open and explains it.
+    harness.get_by_label("Save");
+    harness.get_by_label_contains("you sign in at the Windows logon screen");
+    picture(&mut harness, "editor.png");
+}
+
+#[test]
+fn escape_closes_the_editor() {
+    let settings = tempfile::tempdir().unwrap();
+    let (_runtime, mut harness) = start_app(1.0, Store::at(settings.path()));
+    harness.run();
+    harness
+        .get_all_by_label("New connection")
+        .next()
+        .unwrap()
+        .click();
+    harness.run();
+    harness.get_by_label("Save");
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+    assert!(harness.query_by_label("Save").is_none());
+}
+
+#[test]
+fn deleting_a_connection_asks_first() {
+    let settings = tempfile::tempdir().unwrap();
+    let store = Store::at(settings.path());
+    let saved = Profile {
+        name: "Work PC".into(),
+        host: "pc.example.test".into(),
+        remember_password: false,
+        ..Profile::default()
+    };
+    store.save_profiles(std::slice::from_ref(&saved)).unwrap();
+    let (_runtime, mut harness) = start_app(1.0, store.clone());
+    harness.run();
+    harness.get_by_label("Delete").click();
+    harness.run();
+    harness.get_by_label("Delete Work PC?");
+    picture(&mut harness, "delete.png");
+    assert_eq!(store.profiles().unwrap().len(), 1, "deleted without asking");
+    // The dialog's button comes after the row's.
+    harness.get_all_by_label("Delete").last().unwrap().click();
+    harness.run();
+    assert!(store.profiles().unwrap().is_empty());
+    harness.get_by_label("No connections yet");
+}
+
+#[test]
+fn an_unknown_certificate_is_trusted_from_its_card() {
+    let server = start_server();
+    let settings = tempfile::tempdir().unwrap();
+    let store = Store::at(settings.path());
+    let saved = profile(&server);
+    store.save_profiles(std::slice::from_ref(&saved)).unwrap();
+    let (_runtime, mut harness) = start_app(1.0, store.clone());
+    harness.run();
+    harness.get_by_label("Connect").click();
+    harness.run();
+    harness.event(Event::Text("secret".into()));
+    harness.run();
+    harness.get_all_by_label("Connect").last().unwrap().click();
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while harness
+        .query_by_label("Unknown server certificate")
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the certificate was never questioned"
+        );
+        harness.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    harness.run_steps(2);
+    picture(&mut harness, "certificate.png");
+    harness.get_by_label("Always trust").click();
+    while !harness
+        .state()
+        .session()
+        .is_some_and(|session| session.status().is_connected())
+    {
+        assert!(Instant::now() < deadline, "trusting did not connect");
+        harness.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        store.pinned_certificate(&saved.endpoint()),
+        Some(server.fingerprint.clone())
+    );
+    std::mem::forget(server);
+}
+
+#[test]
+fn stopping_the_agent_shows_that_it_is_paused() {
+    let mut fixture = connect_through_ui(1.0);
+    // The toolbar appears at the top edge above it.
+    fixture
+        .harness
+        .event(Event::PointerMoved(pos2(WINDOW.0 as f32 / 2.0, 2.0)));
+    fixture.harness.run_steps(3);
+    fixture.harness.get_by_label("Stop agent").click();
+    fixture.harness.run_steps(3);
+    fixture.harness.get_by_label("Agent paused");
+    fixture.harness.get_by_label("Allow agent");
+    picture(&mut fixture.harness, "session.png");
+    fixture.harness.get_by_label("Allow").click();
+    fixture.harness.run_steps(3);
+    assert!(fixture.harness.query_by_label("Agent paused").is_none());
 }
 
 #[test]

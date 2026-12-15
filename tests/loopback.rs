@@ -158,6 +158,26 @@ async fn unknown_certificate_is_reported_with_its_fingerprint() {
         Status::UntrustedCertificate {
             endpoint: format!("127.0.0.1:{}", server.port),
             fingerprint: server.fingerprint.clone(),
+            pinned: None,
+        }
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_certificate_is_reported_with_the_pinned_one() {
+    let server = start_server();
+    let pinned = "00".repeat(32);
+    let session = connect(&server, Some(pinned.clone()));
+    wait_for("the certificate question", || {
+        session.status().is_finished()
+    })
+    .await;
+    assert_eq!(
+        session.status(),
+        Status::UntrustedCertificate {
+            endpoint: format!("127.0.0.1:{}", server.port),
+            fingerprint: server.fingerprint.clone(),
+            pinned: Some(pinned),
         }
     );
 }

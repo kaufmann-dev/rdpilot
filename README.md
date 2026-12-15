@@ -58,11 +58,12 @@ Choose **New connection** and enter the server (`pc.example.com` or `pc:3389`), 
 | Password       | Kept in the system keychain when **Remember password** is on, otherwise asked for on every connect             |
 | Share a folder | A local folder that the remote computer sees as `\\tsclient\rdpilot`; the toolbar's **Shared folder** opens it |
 
-On the first connect, RDPilot shows the server certificate's fingerprint. Choose **Always trust** or **Trust once**.
+On the first connect, RDPilot shows the server certificate's fingerprint. Choose **Always trust** or **Trust once**. If a
+trusted server later shows a different certificate, RDPilot warns that it changed and shows both fingerprints.
 
-Move the pointer to the top edge for the toolbar: **Full screen** (Ctrl+Alt+Enter), **Ctrl+Alt+Del**, **Win**, **Stop
-agent**, **Shared folder** and **Disconnect**. Resizing the window changes the remote resolution, so the picture never
-gets scaled.
+The toolbar opens when the pointer touches the small handle at the top centre: **Full screen** (Ctrl+Alt+Enter),
+**Ctrl+Alt+Del**, **Win**, **Shared folder**, **Stop agent**, **Connect Claude…** and **Disconnect**; hover a button for
+its name. Resizing the window changes the remote resolution, so the picture never gets scaled.
 
 ## Let Claude control it
 
@@ -78,8 +79,8 @@ path.
 For Claude Desktop, the dialog also shows the entry for `claude_desktop_config.json`.
 
 Then open a connection in RDPilot and give Claude a task. While the agent acts, a blue frame appears and your mouse and
-keyboard pause. **Stop agent** ends the current action at once and refuses further ones until you choose **Allow
-agent**. With several RDPilot windows open, the agent picks one by its connection name.
+keyboard pause. **Stop agent** ends the current action at once and refuses further ones; **Agent paused** shows at the
+bottom until you choose **Allow**. With several RDPilot windows open, the agent picks one by its connection name.
 
 | `rdpilot-mcp` option   | Default     | Meaning                                                                  |
 | ---------------------- | ----------- | ------------------------------------------------------------------------ |
@@ -101,8 +102,9 @@ Screenshots wait until the remote screen has stopped changing after the last act
 | `run_powershell`                                                                               | Run a script, get its output |
 | `status`                                                                                       | Connection and settings      |
 
-`run_powershell` opens the Run dialog (Win+R) and passes the script through the clipboard. It overwrites the remote
-clipboard, and it fails if the server blocks clipboard redirection or the Run dialog.
+`run_powershell` opens the Run dialog (Win+R) and passes the script through the clipboard; PowerShell runs it only if the
+clipboard still holds that script. It overwrites the remote clipboard, and with it your local one, and it fails if the
+server blocks clipboard redirection or the Run dialog.
 
 ## Development
 

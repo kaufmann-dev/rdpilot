@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui_wgpu::RenderState;
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Frame, Key, Margin, Pos2, Rect,
-    RichText, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Frame, Key, KeyboardShortcut,
+    Layout, Margin, Modifiers, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions,
+    UiBuilder, Vec2, ViewportCommand, pos2, vec2,
 };
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 
@@ -16,11 +17,12 @@ use crate::control::{self, endpoint::Endpoint};
 use crate::display::{DesktopLayout, ResizeDebouncer, snap_to_pixel};
 use crate::drive;
 use crate::input::{self, HeldKeys, MouseButton, WheelAccumulator};
-use crate::keymap::{Combination, Layout};
+use crate::keymap::{Combination, Layout as KeyboardLayout};
 use crate::profile::{Profile, Security, Store, format_fingerprint};
 use crate::render::DesktopTexture;
 use crate::session::{ClipboardMode, Pointer, Session, SessionConfig, Status};
 use crate::theme;
+use crate::ui::{self, Button, Icon, Kind, RowAction, Severity};
 
 /// Keyboard layouts offered in the connection form.
 const LAYOUTS: [(u32, &str); 4] = [
@@ -30,10 +32,26 @@ const LAYOUTS: [(u32, &str); 4] = [
     (0x0409, "English (US)"),
 ];
 
+/// Opens the form for a new connection.
+const NEW_CONNECTION: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
+
 /// Height of the strip at the top edge that reveals the toolbar.
 const TOOLBAR_REVEAL: f32 = 6.0;
+/// Toolbar width assumed before it was first drawn.
+const TOOLBAR_WIDTH: f32 = 460.0;
 /// The agent's frame stays this long after its last action.
 const AGENT_SHOWN_FOR: Duration = Duration::from_millis(1500);
+/// How long a copy button shows that it copied.
+const COPIED_FOR: f64 = 2.0;
+
+/// Width of the cards on the empty start screen and over the desktop.
+const CARD_WIDTH: f32 = 456.0;
+
+/// The copy buttons, to show which one just copied.
+const COPY_CLAUDE_CODE: u8 = 0;
+const COPY_CLAUDE_DESKTOP: u8 = 1;
+const COPY_FINGERPRINT: u8 = 2;
+const COPY_PINNED: u8 = 3;
 
 pub struct App {
     runtime: tokio::runtime::Handle,
@@ -47,6 +65,10 @@ pub struct App {
     notice: Option<String>,
     editor: Option<Editor>,
     prompt: Option<PasswordPrompt>,
+    /// The connection (by id) whose deletion waits for confirmation.
+    confirm_delete: Option<String>,
+    /// Which copy button copied, and when (in egui time).
+    copied: Option<(u8, f64)>,
     active: Option<ActiveSession>,
 }
 
@@ -55,6 +77,7 @@ struct Editor {
     server: String,
     password: String,
     is_new: bool,
+    has_saved_password: bool,
     error: Option<String>,
 }
 
@@ -62,6 +85,8 @@ struct PasswordPrompt {
     profile: Profile,
     password: String,
     remember: bool,
+    /// The password field got the focus once; after that, Tab may move it.
+    focused: bool,
 }
 
 /// Where the desktop was drawn in the last frame.
@@ -111,9 +136,12 @@ struct ActiveSession {
     wheel: WheelAccumulator,
     pointer: Option<PointerSprite>,
     surface: Option<Surface>,
+    /// The toolbar while it is shown.
     toolbar: Option<Rect>,
-    /// The bar shown while the agent acts.
-    agent_bar: Option<Rect>,
+    /// Width of the toolbar when it was last shown; the strip that reveals it is as wide.
+    toolbar_width: f32,
+    /// Bars and chips over the desktop; input there is not forwarded.
+    overlays: Vec<Rect>,
     fullscreen: bool,
     last_mouse: Option<(u16, u16)>,
 }
@@ -129,14 +157,14 @@ impl ActiveSession {
     }
 
     fn send_combination(&self, text: &str) {
-        let layout = Layout::from_lcid(self.session.profile.keyboard_layout).0;
+        let layout = KeyboardLayout::from_lcid(self.session.profile.keyboard_layout).0;
         if let Ok(combination) = Combination::parse(text, layout) {
             self.session.try_send(combination.tap_events());
         }
     }
 }
 
-/// What the user chose in a dialog, applied after the dialog is drawn.
+/// What the user chose over the desktop, applied after it is drawn.
 enum Action {
     TrustCertificate {
         always: bool,
@@ -144,6 +172,7 @@ enum Action {
         fingerprint: String,
     },
     Reconnect,
+    EditConnection,
     CloseSession,
     ShowClaudeSetup,
 }
@@ -184,6 +213,8 @@ impl App {
             notice,
             editor: None,
             prompt: None,
+            confirm_delete: None,
+            copied: None,
             active: None,
         })
     }
@@ -191,6 +222,13 @@ impl App {
     /// The open connection, if any.
     pub fn session(&self) -> Option<&Arc<Session>> {
         self.active.as_ref().map(|active| &active.session)
+    }
+
+    fn modal_open(&self) -> bool {
+        self.editor.is_some()
+            || self.prompt.is_some()
+            || self.show_claude_setup
+            || self.confirm_delete.is_some()
     }
 
     fn save_profiles(&mut self) {
@@ -218,6 +256,7 @@ impl App {
                     profile,
                     password: String::new(),
                     remember,
+                    focused: false,
                 });
             }
         }
@@ -283,7 +322,8 @@ impl App {
             pointer: None,
             surface: None,
             toolbar: None,
-            agent_bar: None,
+            toolbar_width: TOOLBAR_WIDTH,
+            overlays: Vec::new(),
             fullscreen: false,
             last_mouse: None,
         });
@@ -295,6 +335,18 @@ impl App {
         active.session.try_send(release);
         active.session.disconnect();
         active.texture.free(&self.render_state);
+    }
+
+    /// Ends the session and returns to the start screen.
+    fn end_session(&mut self, ctx: &egui::Context) -> Option<Profile> {
+        let active = self.active.take()?;
+        if active.fullscreen {
+            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        }
+        let profile = active.session.profile.clone();
+        self.close(active);
+        ctx.send_viewport_cmd(ViewportCommand::Title("rdpilot".into()));
+        Some(profile)
     }
 
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
@@ -324,227 +376,362 @@ impl App {
                     self.connect(ctx, profile, password, accepted);
                 }
             }
+            Action::EditConnection => {
+                if let Some(profile) = self.end_session(ctx) {
+                    let saved = self
+                        .profiles
+                        .iter()
+                        .find(|saved| saved.id == profile.id)
+                        .cloned()
+                        .unwrap_or(profile);
+                    self.editor = Some(Editor::new(saved, false));
+                }
+            }
             Action::ShowClaudeSetup => self.show_claude_setup = true,
             Action::CloseSession => {
-                if let Some(active) = self.active.take() {
-                    if active.fullscreen {
-                        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
-                    }
-                    self.close(active);
-                }
-                ctx.send_viewport_cmd(ViewportCommand::Title("rdpilot".into()));
+                self.end_session(ctx);
             }
         }
+    }
+
+    /// Whether copy button `id` copied a moment ago; keeps repainting until that ends.
+    fn just_copied(&self, ctx: &egui::Context, id: u8) -> bool {
+        just_copied(self.copied, ctx, id)
     }
 
     // ── Start screen ──────────────────────────────────────────────────────────────────────
 
     fn start_screen(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let mut connect = None;
-        let mut edit = None;
-        let mut delete = None;
-        egui::CentralPanel::default()
+        let new_shortcut = ctx.format_shortcut(&NEW_CONNECTION);
+
+        egui::Panel::top("toolbar")
             .frame(
                 Frame::new()
                     .fill(theme::BACKGROUND)
-                    .inner_margin(Margin::same(24)),
+                    .inner_margin(Margin::symmetric(10, 7)),
             )
+            .show_separator_line(true)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("rdpilot").size(22.0).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("New connection").clicked() {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (mark, _) = ui.allocate_exact_size(vec2(24.0, 28.0), Sense::hover());
+                    ui::paint_icon(
+                        ui.painter(),
+                        Rect::from_center_size(mark.center(), vec2(22.0, 22.0)),
+                        Icon::BrandMark,
+                        theme::TEXT,
+                    );
+                    ui.label(RichText::new("rdpilot").size(13.5).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if Button::new("New connection", Kind::Primary)
+                            .icon(Icon::Plus)
+                            .shortcut(&new_shortcut)
+                            .show(ui)
+                            .clicked()
+                        {
                             self.editor = Some(Editor::new(Profile::default(), true));
                         }
-                        if ui.button("Connect Claude…").clicked() {
+                        if Button::new("Connect Claude…", Kind::Secondary)
+                            .icon(Icon::Agent)
+                            .show(ui)
+                            .clicked()
+                        {
                             self.show_claude_setup = true;
                         }
                     });
                 });
-                ui.add_space(theme::SPACING_LG);
-                if let Some(notice) = &self.notice {
-                    banner(
-                        ui,
-                        notice,
-                        theme::WARNING,
-                        theme::WARNING_BG,
-                        theme::WARNING_BORDER,
+            });
+
+        egui::Panel::bottom("status")
+            .frame(
+                Frame::new()
+                    .fill(theme::BACKGROUND)
+                    .inner_margin(Margin::symmetric(10, 4)),
+            )
+            .show_separator_line(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let hint = if self.profiles.is_empty() {
+                        format!("Remote Desktop with Claude  ·  {new_shortcut}: new connection")
+                    } else {
+                        format!("Click a connection to connect  ·  {new_shortcut}: new connection")
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(hint).size(11.5).color(theme::MUTED))
+                            .truncate(),
                     );
-                    ui.add_space(theme::SPACING);
-                }
-                if self.profiles.is_empty() {
-                    ui.add_space(48.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(RichText::new("No connections yet").size(16.0));
-                        ui.label(
-                            RichText::new(
-                                "Add the computer you want to reach over Remote Desktop.",
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        match &self.control {
+                            Ok(_) => ui::status_pill(ui, Severity::Success, "Agent ready")
+                                .on_hover_text("Claude can reach rdpilot once you connect it."),
+                            Err(error) => ui::status_pill(
+                                ui,
+                                Severity::Error,
+                                &format!("The agent cannot reach rdpilot: {error}"),
+                            ),
+                        };
+                        if let Some(notice) = self.notice.clone() {
+                            if ui::sized_icon_button(
+                                ui,
+                                Icon::Close,
+                                "Dismiss",
+                                false,
+                                "Dismiss",
+                                20.0,
                             )
-                            .color(theme::MUTED),
-                        );
-                        ui.add_space(theme::SPACING);
-                        if ui.button("New connection").clicked() {
-                            self.editor = Some(Editor::new(Profile::default(), true));
+                            .clicked()
+                            {
+                                self.notice = None;
+                            }
+                            ui::status_pill(ui, Severity::Warning, &notice);
                         }
                     });
+                });
+            });
+
+        let mut chosen = None;
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(theme::BACKGROUND))
+            .show(ui, |ui| {
+                if self.profiles.is_empty() {
+                    self.empty_state(ui, &new_shortcut);
                     return;
                 }
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (index, profile) in self.profiles.iter().enumerate() {
-                        Frame::new()
-                            .fill(theme::RAISED)
-                            .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                            .corner_radius(CornerRadius::same(theme::RADIUS as u8))
-                            .inner_margin(Margin::symmetric(14, 10))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(profile.display_name())
-                                                .size(15.0)
-                                                .strong(),
-                                        );
-                                        let user = match (
-                                            profile.domain.trim(),
-                                            profile.username.trim(),
-                                        ) {
-                                            ("", user) => user.to_owned(),
-                                            (domain, user) => format!("{domain}\\{user}"),
-                                        };
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{}  ·  {user}  ·  {}",
-                                                profile.endpoint(),
-                                                profile.security.label()
-                                            ))
-                                            .color(theme::MUTED),
-                                        );
-                                    });
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui.button("Delete").clicked() {
-                                                delete = Some(index);
-                                            }
-                                            if ui.button("Edit").clicked() {
-                                                edit = Some(index);
-                                            }
-                                            if ui
-                                                .button(RichText::new("Connect").strong())
-                                                .clicked()
-                                            {
-                                                connect = Some(profile.clone());
-                                            }
-                                        },
-                                    );
-                                });
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        let width = (ui.available_width() - 48.0).clamp(280.0, 740.0);
+                        let margin = ((ui.available_width() - width) * 0.5).max(16.0);
+                        ui.add_space(24.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(margin);
+                            ui.vertical(|ui| {
+                                ui.set_width(width);
+                                let count = match self.profiles.len() {
+                                    1 => "1 saved".to_owned(),
+                                    n => format!("{n} saved"),
+                                };
+                                ui::panel_header(ui, "CONNECTIONS", &count);
+                                ui.add_space(theme::SPACING);
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                for (index, profile) in self.profiles.iter().enumerate() {
+                                    if let Some(action) = ui::connection_row(
+                                        ui,
+                                        profile.display_name(),
+                                        &connection_detail(profile),
+                                        profile.security.label(),
+                                    ) {
+                                        chosen = Some((index, action));
+                                    }
+                                }
+                                ui.add_space(24.0);
                             });
-                        ui.add_space(theme::SPACING);
+                        });
+                    });
+            });
+
+        match chosen {
+            Some((index, RowAction::Connect)) => {
+                let profile = self.profiles[index].clone();
+                self.request_connect(&ctx, profile);
+            }
+            Some((index, RowAction::Edit)) => {
+                self.editor = Some(Editor::new(self.profiles[index].clone(), false));
+            }
+            Some((index, RowAction::Delete)) => {
+                self.confirm_delete = Some(self.profiles[index].id.clone());
+            }
+            None => {}
+        }
+    }
+
+    fn empty_state(&mut self, ui: &mut egui::Ui, new_shortcut: &str) {
+        let area = ui.max_rect();
+        let size = vec2(CARD_WIDTH.min(area.width() - 32.0), 300.0);
+        let card = Align2::CENTER_CENTER.align_size_within_rect(size, area);
+        ui.scope_builder(UiBuilder::new().max_rect(card), |ui| {
+            ui::card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    let (mark, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+                    ui::paint_icon(ui.painter(), mark, Icon::BrandMark, theme::TEXT);
+                    ui.add_space(10.0);
+                    ui.label(RichText::new("No connections yet").size(17.0));
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Add the computer you want to reach over Remote Desktop.")
+                            .size(12.0)
+                            .color(theme::MUTED),
+                    );
+                    ui.add_space(14.0);
+                    if Button::new("New connection", Kind::Primary)
+                        .icon(Icon::Plus)
+                        .shortcut(new_shortcut)
+                        .show(ui)
+                        .clicked()
+                    {
+                        self.editor = Some(Editor::new(Profile::default(), true));
+                    }
+                    ui.add_space(14.0);
+                    ui::hairline(ui);
+                    ui.add_space(12.0);
+                    if ui::card_link(
+                        ui,
+                        Icon::Agent,
+                        "Let Claude use the remote desktop",
+                        "Register rdpilot with Claude once",
+                    )
+                    .clicked()
+                    {
+                        self.show_claude_setup = true;
                     }
                 });
             });
-        if let Some(index) = edit {
-            self.editor = Some(Editor::new(self.profiles[index].clone(), false));
-        }
-        if let Some(index) = delete {
-            let removed = self.profiles.remove(index);
-            removed.forget_password();
-            self.save_profiles();
-        }
-        if let Some(profile) = connect {
-            self.request_connect(&ctx, profile);
-        }
+        });
     }
+
+    // ── Dialogs ───────────────────────────────────────────────────────────────────────────
 
     fn editor_dialog(&mut self, ctx: &egui::Context) {
         let Some(editor) = &mut self.editor else {
             return;
         };
-        let mut close = false;
-        let mut save = false;
-        egui::Modal::new(egui::Id::unique("editor")).show(ctx, |ui| {
-            ui.set_width(420.0_f32.min(ctx.content_rect().width() - 40.0));
-            ui.label(
-                RichText::new(if editor.is_new { "New connection" } else { "Edit connection" })
-                    .size(17.0)
-                    .strong(),
-            );
-            ui.add_space(theme::SPACING);
-            egui::Grid::new("editor_grid")
-                .num_columns(2)
-                .spacing(vec2(theme::SPACING_LG, theme::SPACING))
-                .show(ui, |ui| {
-                    let field = |ui: &mut egui::Ui, label: &str, text: &mut String, hint: &str, password: bool| {
-                        let label = ui.label(label);
-                        ui.add(
-                            egui::TextEdit::singleline(text)
-                                .hint_text(hint)
-                                .password(password)
-                                .desired_width(260.0),
+        let title = if editor.is_new {
+            "New connection"
+        } else {
+            "Edit connection"
+        };
+        let buttons = [
+            Button::new("Cancel", Kind::Secondary),
+            Button::new("Save", Kind::Primary),
+        ];
+        let response = ui::modal(ctx, "editor", title, 460.0, &buttons, |ui| {
+            let grid = |id: &str| {
+                egui::Grid::new(id)
+                    .num_columns(2)
+                    .min_col_width(92.0)
+                    .spacing(vec2(theme::SPACING_LG, theme::SPACING))
+            };
+            let field =
+                |ui: &mut egui::Ui, label: &str, text: &mut String, hint: &str, password: bool| {
+                    let label = ui.label(RichText::new(label).color(theme::TEXT_SECONDARY));
+                    ui.add(
+                        egui::TextEdit::singleline(text)
+                            .hint_text(hint)
+                            .password(password)
+                            .desired_width(290.0),
+                    )
+                    .labelled_by(label.id);
+                    ui.end_row();
+                };
+
+            ui::section_label(ui, "SERVER");
+            grid("editor_server").show(ui, |ui| {
+                field(ui, "Name", &mut editor.profile.name, "Work PC", false);
+                field(
+                    ui,
+                    "Server",
+                    &mut editor.server,
+                    "pc.example.com or pc:3389",
+                    false,
+                );
+            });
+            ui.add_space(theme::SPACING_LG);
+
+            ui::section_label(ui, "SIGN-IN");
+            grid("editor_sign_in").show(ui, |ui| {
+                field(ui, "Domain", &mut editor.profile.domain, "optional", false);
+                field(ui, "User name", &mut editor.profile.username, "", false);
+                let hint = if editor.has_saved_password {
+                    "unchanged"
+                } else {
+                    ""
+                };
+                field(ui, "Password", &mut editor.password, hint, true);
+                ui.label("");
+                ui.checkbox(
+                    &mut editor.profile.remember_password,
+                    "Remember password in the system keychain",
+                );
+                ui.end_row();
+            });
+            ui.add_space(theme::SPACING_LG);
+
+            ui::section_label(ui, "SESSION");
+            grid("editor_session").show(ui, |ui| {
+                ui.label(RichText::new("Security").color(theme::TEXT_SECONDARY));
+                ui.allocate_ui(vec2(290.0, 28.0), |ui| {
+                    ui::segmented_toggle(
+                        ui,
+                        &mut editor.profile.security,
+                        &[
+                            (
+                                Security::Nla,
+                                "NLA",
+                                "Network Level Authentication: you sign in before the desktop opens",
+                            ),
+                            (
+                                Security::Tls,
+                                "TLS",
+                                "Without Network Level Authentication: you sign in at the Windows logon screen",
+                            ),
+                        ],
+                    );
+                });
+                ui.end_row();
+                if editor.profile.security == Security::Tls {
+                    ui.label("");
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "For servers without Network Level Authentication; you sign in at the Windows logon screen.",
+                            )
+                            .size(11.5)
+                            .color(theme::MUTED),
                         )
-                        .labelled_by(label.id);
-                        ui.end_row();
-                    };
-                    field(ui, "Name", &mut editor.profile.name, "Work PC", false);
-                    field(ui, "Server", &mut editor.server, "pc.example.com or pc:3389", false);
-                    field(ui, "Domain", &mut editor.profile.domain, "optional", false);
-                    field(ui, "User name", &mut editor.profile.username, "", false);
-                    let hint = if editor.is_new { "" } else { "unchanged" };
-                    field(ui, "Password", &mut editor.password, hint, true);
-                    ui.label("");
-                    ui.checkbox(&mut editor.profile.remember_password, "Remember password in the system keychain");
-                    ui.end_row();
-                    ui.label("Security");
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut editor.profile.security, Security::Nla, "NLA");
-                        ui.radio_value(&mut editor.profile.security, Security::Tls, "TLS");
-                    });
-                    ui.end_row();
-                    let keyboard = ui.label("Keyboard");
-                    let current = LAYOUTS
-                        .iter()
-                        .find(|(id, _)| *id == editor.profile.keyboard_layout)
-                        .map_or_else(|| format!("0x{:04X}", editor.profile.keyboard_layout), |(_, name)| (*name).to_owned());
-                    egui::ComboBox::from_id_salt("layout")
-                        .selected_text(current)
-                        .width(260.0)
-                        .show_ui(ui, |ui| {
-                            for (id, name) in LAYOUTS {
-                                ui.selectable_value(&mut editor.profile.keyboard_layout, id, name);
-                            }
-                        })
-                        .response
-                        .labelled_by(keyboard.id);
-                    ui.end_row();
-                    ui.label("");
-                    ui.checkbox(
-                        &mut editor.profile.share_folder,
-                        format!("Share a folder with the remote computer ({})", drive::REMOTE_PATH),
+                        .wrap(),
                     );
                     ui.end_row();
-                });
-            ui.label(
-                RichText::new("TLS: for servers without Network Level Authentication; you sign in at the Windows logon screen.")
-                    .color(theme::MUTED)
-                    .size(12.0),
-            );
+                }
+                let keyboard = ui.label(RichText::new("Keyboard").color(theme::TEXT_SECONDARY));
+                let current = LAYOUTS
+                    .iter()
+                    .find(|(id, _)| *id == editor.profile.keyboard_layout)
+                    .map_or_else(
+                        || format!("0x{:04X}", editor.profile.keyboard_layout),
+                        |(_, name)| (*name).to_owned(),
+                    );
+                egui::ComboBox::from_id_salt("layout")
+                    .selected_text(current)
+                    .width(290.0)
+                    .show_ui(ui, |ui| {
+                        for (id, name) in LAYOUTS {
+                            ui.selectable_value(&mut editor.profile.keyboard_layout, id, name);
+                        }
+                    })
+                    .response
+                    .labelled_by(keyboard.id);
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(
+                    &mut editor.profile.share_folder,
+                    format!("Share a folder with the remote computer ({})", drive::REMOTE_PATH),
+                );
+                ui.end_row();
+            });
+
             if let Some(error) = &editor.error {
                 ui.add_space(theme::SPACING);
-                ui.colored_label(theme::ERROR, error);
+                ui::error_box(ui, error);
             }
-            ui.add_space(theme::SPACING_LG);
-            ui.horizontal(|ui| {
-                if ui.button(RichText::new("Save").strong()).clicked() {
-                    save = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    close = true;
-                }
-            });
+            // Enter saves.
+            ui.input(|input| input.key_pressed(Key::Enter))
         });
-        if save {
+        if response.clicked == Some(1) || response.inner {
             match editor.apply_server() {
                 Ok(()) => {
                     let editor = self.editor.take().expect("editor is open");
@@ -552,7 +739,7 @@ impl App {
                 }
                 Err(error) => editor.error = Some(error),
             }
-        } else if close {
+        } else if response.clicked.is_some() || response.dismissed {
             self.editor = None;
         }
     }
@@ -577,17 +764,13 @@ impl App {
         let Some(prompt) = &mut self.prompt else {
             return;
         };
-        let mut connect = false;
-        let mut cancel = false;
-        egui::Modal::new(egui::Id::unique("password")).show(ctx, |ui| {
-            ui.set_width(360.0);
-            ui.label(
-                RichText::new(format!("Connect to {}", prompt.profile.display_name()))
-                    .size(16.0)
-                    .strong(),
-            );
-            ui.add_space(theme::SPACING);
-            let label = ui.label("Password");
+        let title = format!("Connect to {}", prompt.profile.display_name());
+        let buttons = [
+            Button::new("Cancel", Kind::Secondary),
+            Button::new("Connect", Kind::Primary),
+        ];
+        let response = ui::modal(ctx, "password", &title, 380.0, &buttons, |ui| {
+            let label = ui.label(RichText::new("Password").color(theme::TEXT_SECONDARY));
             let field = ui
                 .add(
                     egui::TextEdit::singleline(&mut prompt.password)
@@ -595,40 +778,153 @@ impl App {
                         .desired_width(f32::INFINITY),
                 )
                 .labelled_by(label.id);
-            field.request_focus();
-            if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                connect = true;
+            if !prompt.focused {
+                field.request_focus();
+                prompt.focused = true;
             }
+            let enter = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
             ui.checkbox(&mut prompt.remember, "Remember password");
-            ui.add_space(theme::SPACING);
-            ui.horizontal(|ui| {
-                if ui.button(RichText::new("Connect").strong()).clicked() {
-                    connect = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
-            });
+            enter
         });
-        if connect {
-            let prompt = self.prompt.take().expect("prompt is open");
-            let mut profile = prompt.profile;
-            if prompt.remember != profile.remember_password {
-                profile.remember_password = prompt.remember;
-                if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
-                    existing.remember_password = prompt.remember;
-                }
+        let connect = response.clicked == Some(1) || response.inner;
+        if !connect {
+            if response.clicked.is_some() || response.dismissed {
+                self.prompt = None;
+            }
+            return;
+        }
+        let prompt = self.prompt.take().expect("prompt is open");
+        let mut profile = prompt.profile;
+        if prompt.remember != profile.remember_password {
+            profile.remember_password = prompt.remember;
+            if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
+                existing.remember_password = prompt.remember;
+            }
+            self.save_profiles();
+        }
+        if prompt.remember
+            && let Err(error) = profile.save_password(&prompt.password)
+        {
+            self.notice = Some(format!("The password could not be saved: {error}"));
+        }
+        let accepted = self.pinned(&profile);
+        self.connect(ctx, profile, prompt.password, accepted);
+    }
+
+    fn delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.confirm_delete.clone() else {
+            return;
+        };
+        let Some(index) = self.profiles.iter().position(|profile| profile.id == id) else {
+            self.confirm_delete = None;
+            return;
+        };
+        let title = format!("Delete {}?", self.profiles[index].display_name());
+        let buttons = [
+            Button::new("Cancel", Kind::Secondary),
+            Button::new("Delete", Kind::Danger).icon(Icon::Trash),
+        ];
+        let response = ui::modal(ctx, "delete", &title, 380.0, &buttons, |ui| {
+            ui.label(
+                RichText::new("Its saved password is removed from the keychain too.")
+                    .color(theme::TEXT_SECONDARY),
+            );
+        });
+        match response.clicked {
+            Some(1) => {
+                self.confirm_delete = None;
+                let removed = self.profiles.remove(index);
+                removed.forget_password();
                 self.save_profiles();
             }
-            if prompt.remember
-                && let Err(error) = profile.save_password(&prompt.password)
-            {
-                self.notice = Some(format!("The password could not be saved: {error}"));
-            }
-            let accepted = self.pinned(&profile);
-            self.connect(ctx, profile, prompt.password, accepted);
-        } else if cancel {
-            self.prompt = None;
+            Some(_) => self.confirm_delete = None,
+            None if response.dismissed => self.confirm_delete = None,
+            None => {}
+        }
+    }
+
+    fn claude_setup_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_claude_setup {
+            return;
+        }
+        let bridge = claude_bridge_path();
+        let code = format!(
+            "claude mcp add --scope user rdpilot -- \"{}\"",
+            bridge.display()
+        );
+        let desktop = serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": { "rdpilot": { "command": bridge.display().to_string() } }
+        }))
+        .unwrap_or_default();
+        let copied = [
+            self.just_copied(ctx, COPY_CLAUDE_CODE),
+            self.just_copied(ctx, COPY_CLAUDE_DESKTOP),
+        ];
+        let time = ctx.input(|input| input.time);
+        let control = self.control.as_ref().map_err(Clone::clone);
+        let buttons = [Button::new("Done", Kind::Primary)];
+        let response = ui::modal(
+            ctx,
+            "claude_setup",
+            "Connect Claude",
+            580.0,
+            &buttons,
+            |ui| {
+                ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Register rdpilot's MCP server once. While a connection is open here, Claude can then see and \
+                         control the remote desktop. Nothing is installed on the remote computer.",
+                    )
+                    .color(theme::TEXT_SECONDARY),
+                )
+                .wrap(),
+            );
+                ui.add_space(theme::SPACING);
+                match &control {
+                    Ok(_) => {
+                        ui::status_pill(ui, Severity::Success, "rdpilot is ready for the agent.")
+                    }
+                    Err(error) => ui::status_pill(
+                        ui,
+                        Severity::Error,
+                        &format!("The agent cannot reach rdpilot: {error}"),
+                    ),
+                };
+                ui.add_space(theme::SPACING_LG);
+                let mut copy = None;
+                ui.label(RichText::new("Claude Code (terminal)").size(12.5).strong());
+                if ui::copy_box(ui, &code, copied[0]) {
+                    copy = Some(COPY_CLAUDE_CODE);
+                }
+                ui.add_space(theme::SPACING);
+                ui.label(
+                    RichText::new("Claude Desktop (claude_desktop_config.json)")
+                        .size(12.5)
+                        .strong(),
+                );
+                if ui::copy_box(ui, &desktop, copied[1]) {
+                    copy = Some(COPY_CLAUDE_DESKTOP);
+                }
+                ui.add_space(theme::SPACING);
+                ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "A blue frame shows while the agent acts. Your mouse and keyboard pause meanwhile; Stop agent ends it at once.",
+                    )
+                    .color(theme::MUTED)
+                    .size(11.5),
+                )
+                .wrap(),
+            );
+                copy
+            },
+        );
+        if let Some(id) = response.inner {
+            self.copied = Some((id, time));
+        }
+        if response.clicked.is_some() || response.dismissed {
+            self.show_claude_setup = false;
         }
     }
 
@@ -638,10 +934,17 @@ impl App {
         let ctx = ui.ctx().clone();
         let render_state = self.render_state.clone();
         let agent = Arc::clone(&self.agent);
+        let time = ctx.input(|input| input.time);
+        let copied = [
+            just_copied(self.copied, &ctx, COPY_FINGERPRINT),
+            just_copied(self.copied, &ctx, COPY_PINNED),
+        ];
         let active = self.active.as_mut()?;
         let status = active.session.status();
         let ppp = ctx.pixels_per_point();
         let mut action = None;
+        let mut copy = None;
+        active.overlays.clear();
 
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::CANVAS))
@@ -703,9 +1006,9 @@ impl App {
                         desktop_height,
                     };
                     active.surface = Some(surface);
-                    if !fits {
-                        chip(
-                            ui,
+                    if !fits && status.is_connected() {
+                        ui::overlay_chip(
+                            ui.painter(),
                             area.right_bottom() - vec2(12.0, 12.0),
                             Align2::RIGHT_BOTTOM,
                             "scaled",
@@ -722,81 +1025,32 @@ impl App {
                     );
                     ctx.request_repaint_after(AGENT_SHOWN_FOR);
                 }
-
-                action = status_overlay(ui, area, &status, active.session.profile.display_name());
+                if !status.is_connected() {
+                    ui.painter().rect_filled(area, 0.0, theme::OVERLAY_BG);
+                    (action, copy) = status_card(&ctx, &status, &active.session.profile, copied);
+                }
             });
 
+        if let Some(id) = copy {
+            self.copied = Some((id, time));
+        }
+        let active = self.active.as_mut()?;
         if action.is_none() && status.is_connected() {
             action = toolbar(&ctx, active, &agent);
-            active.agent_bar = agent_bar(&ctx, &agent);
+            if let Some(rect) = agent_overlay(&ctx, &agent) {
+                active.overlays.push(rect);
+            }
         } else {
             active.toolbar = None;
-            active.agent_bar = None;
+        }
+        if let Some(notice) = self.notice.clone() {
+            let (rect, dismissed) = notice_chip(&ctx, &notice);
+            active.overlays.push(rect);
+            if dismissed {
+                self.notice = None;
+            }
         }
         action
-    }
-
-    fn claude_setup_dialog(&mut self, ctx: &egui::Context) {
-        if !self.show_claude_setup {
-            return;
-        }
-        let bridge = claude_bridge_path();
-        let code = format!(
-            "claude mcp add --scope user rdpilot -- \"{}\"",
-            bridge.display()
-        );
-        let desktop = serde_json::to_string_pretty(&serde_json::json!({
-            "mcpServers": { "rdpilot": { "command": bridge.display().to_string() } }
-        }))
-        .unwrap_or_default();
-        let mut close = false;
-        egui::Modal::new(egui::Id::unique("claude_setup")).show(ctx, |ui| {
-            ui.set_width(560.0_f32.min(ctx.content_rect().width() - 40.0));
-            ui.label(RichText::new("Connect Claude").size(17.0).strong());
-            ui.add_space(theme::SPACING_SM);
-            ui.label(
-                "Register rdpilot's MCP server once. While a connection is open here, Claude can then see and \
-                 control the remote desktop. Nothing is installed on the remote computer.",
-            );
-            ui.add_space(theme::SPACING);
-            match &self.control {
-                Ok(_) => ui.colored_label(theme::SUCCESS, "rdpilot is ready for the agent."),
-                Err(error) => ui.colored_label(theme::ERROR, format!("The agent cannot reach rdpilot: {error}")),
-            };
-            ui.add_space(theme::SPACING);
-            let snippet = |ui: &mut egui::Ui, title: &str, text: &str| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(title).strong());
-                    if ui.small_button("Copy").clicked() {
-                        ui.ctx().copy_text(text.to_owned());
-                    }
-                });
-                Frame::new()
-                    .fill(theme::WELL)
-                    .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(theme::RADIUS_SM as u8))
-                    .inner_margin(Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new(text).font(FontId::monospace(12.0)));
-                    });
-                ui.add_space(theme::SPACING);
-            };
-            snippet(ui, "Claude Code (terminal)", &code);
-            snippet(ui, "Claude Desktop (claude_desktop_config.json)", &desktop);
-            ui.label(
-                RichText::new("The blue frame shows when the agent acts. Your mouse and keyboard pause while it does; Stop agent ends it at once.")
-                    .color(theme::MUTED)
-                    .size(12.0),
-            );
-            ui.add_space(theme::SPACING);
-            if ui.button("Close").clicked() {
-                close = true;
-            }
-        });
-        if close {
-            self.show_claude_setup = false;
-        }
     }
 }
 
@@ -807,11 +1061,14 @@ impl Editor {
         } else {
             profile.endpoint()
         };
+        let has_saved_password =
+            !is_new && profile.remember_password && profile.load_password().is_some();
         Self {
             profile,
             server,
             password: String::new(),
             is_new,
+            has_saved_password,
             error: None,
         }
     }
@@ -840,6 +1097,28 @@ impl Editor {
     }
 }
 
+fn just_copied(copied: Option<(u8, f64)>, ctx: &egui::Context, id: u8) -> bool {
+    let now = ctx.input(|input| input.time);
+    let recent = copied.is_some_and(|(which, at)| which == id && now - at < COPIED_FOR);
+    if recent {
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+    recent
+}
+
+/// `host:port · DOMAIN\user` for the connection list.
+fn connection_detail(profile: &Profile) -> String {
+    let user = match (profile.domain.trim(), profile.username.trim()) {
+        ("", user) => user.to_owned(),
+        (domain, user) => format!("{domain}\\{user}"),
+    };
+    if user.is_empty() {
+        profile.endpoint()
+    } else {
+        format!("{}  ·  {user}", profile.endpoint())
+    }
+}
+
 fn draw_pointer(
     ui: &egui::Ui,
     ctx: &egui::Context,
@@ -847,13 +1126,13 @@ fn draw_pointer(
     surface: Surface,
     ppp: f32,
 ) {
-    let hover = ctx
-        .pointer_hover_pos()
-        .filter(|pos| surface.rect.contains(*pos));
-    let over_toolbar = hover
-        .zip(active.toolbar)
-        .is_some_and(|(pos, toolbar)| toolbar.contains(pos));
-    let Some(pos) = hover.filter(|_| !over_toolbar) else {
+    // Only on the desktop itself: bars, chips and dialogs keep the normal cursor.
+    let Some(pos) = ctx.pointer_hover_pos().filter(|pos| {
+        surface.rect.contains(*pos)
+            && ctx
+                .layer_id_at(*pos)
+                .is_none_or(|layer| layer.order == egui::Order::Background)
+    }) else {
         return;
     };
     let (pointer, version) = {
@@ -901,132 +1180,249 @@ fn draw_pointer(
     }
 }
 
-fn status_overlay(ui: &mut egui::Ui, area: Rect, status: &Status, name: &str) -> Option<Action> {
+/// The card over the desktop while it is not connected. Returns what the user chose and which
+/// copy button copied.
+fn status_card(
+    ctx: &egui::Context,
+    status: &Status,
+    profile: &Profile,
+    copied: [bool; 2],
+) -> (Option<Action>, Option<u8>) {
     let mut action = None;
-    let card = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
-        let width = 420.0_f32.min(area.width() - 40.0);
-        egui::Area::new(egui::Id::unique("status_card"))
-            .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .show(ui.ctx(), |ui| {
-                Frame::new()
-                    .fill(theme::RAISED)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
-                    .corner_radius(CornerRadius::same(theme::RADIUS as u8))
-                    .inner_margin(Margin::same(18))
-                    .show(ui, |ui| {
-                        ui.set_width(width);
-                        add(ui);
-                    });
+    let mut copy = None;
+    let width = CARD_WIDTH.min(ctx.content_rect().width() - 32.0);
+    let name = profile.display_name();
+    egui::Area::new(egui::Id::unique("status_card"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui::card_frame().show(ui, |ui| {
+                ui.set_width(width - 56.0);
+                ui.vertical_centered(|ui| {
+                    let lead = |ui: &mut egui::Ui, icon: Icon, color: Color32| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+                        ui::paint_icon(ui.painter(), rect, icon, color);
+                        ui.add_space(10.0);
+                    };
+                    let title = |ui: &mut egui::Ui, text: &str, color: Color32| {
+                        ui.label(RichText::new(text).size(16.0).color(color));
+                        ui.add_space(4.0);
+                    };
+                    let muted = |ui: &mut egui::Ui, text: &str| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(text).size(12.0).color(theme::MUTED),
+                            )
+                            .wrap(),
+                        );
+                    };
+                    match status {
+                        Status::Connected => {}
+                        Status::Connecting => {
+                            lead(ui, Icon::BrandMark, theme::TEXT);
+                            title(ui, &format!("Connecting to {name}…"), theme::TEXT);
+                            muted(ui, &profile.endpoint());
+                            ui.add_space(12.0);
+                            ui.add(egui::Spinner::new().size(16.0).color(theme::MUTED));
+                            ui.add_space(14.0);
+                            if ui::button_row(
+                                ui,
+                                Align::Center,
+                                &[Button::new("Cancel", Kind::Secondary)],
+                            )
+                            .is_some()
+                            {
+                                action = Some(Action::CloseSession);
+                            }
+                        }
+                        Status::Reconnecting { attempt, maximum } => {
+                            lead(ui, Icon::BrandMark, theme::TEXT);
+                            title(ui, "Connection lost", theme::TEXT);
+                            muted(
+                                ui,
+                                &format!("Reconnecting to {name}, attempt {attempt} of {maximum}…"),
+                            );
+                            ui.add_space(12.0);
+                            ui::progress_bar(
+                                ui,
+                                200.0,
+                                *attempt as f32 / (*maximum).max(1) as f32,
+                            );
+                            ui.add_space(14.0);
+                            if ui::button_row(
+                                ui,
+                                Align::Center,
+                                &[Button::new("Disconnect", Kind::Secondary)],
+                            )
+                            .is_some()
+                            {
+                                action = Some(Action::CloseSession);
+                            }
+                        }
+                        Status::UntrustedCertificate {
+                            endpoint,
+                            fingerprint,
+                            pinned: None,
+                        } => {
+                            lead(ui, Icon::Shield, theme::TEXT_SECONDARY);
+                            title(ui, "Unknown server certificate", theme::TEXT);
+                            muted(
+                                ui,
+                                &format!(
+                                    "The identity of {endpoint} cannot be verified. Compare the fingerprint with the one shown on the server before trusting it."
+                                ),
+                            );
+                            ui.add_space(12.0);
+                            if ui::copy_box(ui, &format_fingerprint(fingerprint), copied[0]) {
+                                copy = Some(COPY_FINGERPRINT);
+                            }
+                            ui.add_space(14.0);
+                            let trust = |always| Action::TrustCertificate {
+                                always,
+                                endpoint: endpoint.clone(),
+                                fingerprint: fingerprint.clone(),
+                            };
+                            match ui::button_row(
+                                ui,
+                                Align::Center,
+                                &[
+                                    Button::new("Cancel", Kind::Secondary),
+                                    Button::new("Trust once", Kind::Secondary),
+                                    Button::new("Always trust", Kind::Primary),
+                                ],
+                            ) {
+                                Some(0) => action = Some(Action::CloseSession),
+                                Some(1) => action = Some(trust(false)),
+                                Some(_) => action = Some(trust(true)),
+                                None => {}
+                            }
+                        }
+                        Status::UntrustedCertificate {
+                            endpoint,
+                            fingerprint,
+                            pinned: Some(pinned),
+                        } => {
+                            lead(ui, Icon::WarningTriangle, theme::ERROR);
+                            title(ui, "Server certificate changed", theme::ERROR);
+                            muted(
+                                ui,
+                                &format!(
+                                    "{endpoint} shows a different certificate than the one you trusted. Servers renew certificates, but this can also mean that someone intercepts the connection. Continue only if you know why it changed."
+                                ),
+                            );
+                            ui.add_space(12.0);
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                ui::section_label(ui, "TRUSTED BEFORE");
+                                if ui::copy_box(ui, &format_fingerprint(pinned), copied[1]) {
+                                    copy = Some(COPY_PINNED);
+                                }
+                                ui.add_space(theme::SPACING_SM);
+                                ui::section_label(ui, "NOW");
+                                if ui::copy_box(ui, &format_fingerprint(fingerprint), copied[0]) {
+                                    copy = Some(COPY_FINGERPRINT);
+                                }
+                            });
+                            ui.add_space(14.0);
+                            match ui::button_row(
+                                ui,
+                                Align::Center,
+                                &[
+                                    Button::new("Trust new certificate", Kind::Danger),
+                                    Button::new("Cancel", Kind::Primary),
+                                ],
+                            ) {
+                                Some(0) => {
+                                    action = Some(Action::TrustCertificate {
+                                        always: true,
+                                        endpoint: endpoint.clone(),
+                                        fingerprint: fingerprint.clone(),
+                                    });
+                                }
+                                Some(_) => action = Some(Action::CloseSession),
+                                None => {}
+                            }
+                        }
+                        Status::Failed(message) => {
+                            lead(ui, Icon::AlertCircle, theme::ERROR);
+                            title(ui, "Connection failed", theme::TEXT);
+                            ui.add_space(4.0);
+                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                ui::error_box(ui, message);
+                            });
+                            ui.add_space(14.0);
+                            match ui::button_row(
+                                ui,
+                                Align::Center,
+                                &[
+                                    Button::new("Close", Kind::Secondary),
+                                    Button::new("Edit connection", Kind::Secondary)
+                                        .icon(Icon::Pencil),
+                                    Button::new("Try again", Kind::Primary),
+                                ],
+                            ) {
+                                Some(0) => action = Some(Action::CloseSession),
+                                Some(1) => action = Some(Action::EditConnection),
+                                Some(_) => action = Some(Action::Reconnect),
+                                None => {}
+                            }
+                        }
+                        Status::Disconnected(reason) => {
+                            lead(ui, Icon::Monitor, theme::MUTED);
+                            title(ui, "Disconnected", theme::TEXT);
+                            muted(
+                                ui,
+                                reason
+                                    .as_deref()
+                                    .unwrap_or("The connection to the remote computer ended."),
+                            );
+                            ui.add_space(14.0);
+                            match ui::button_row(
+                                ui,
+                                Align::Center,
+                                &[
+                                    Button::new("Close", Kind::Secondary),
+                                    Button::new("Reconnect", Kind::Primary),
+                                ],
+                            ) {
+                                Some(0) => action = Some(Action::CloseSession),
+                                Some(_) => action = Some(Action::Reconnect),
+                                None => {}
+                            }
+                        }
+                    }
+                });
             });
-    };
-    match status {
-        Status::Connected => {}
-        Status::Connecting => card(ui, &mut |ui| {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(format!("Connecting to {name}…"));
-            });
-            if ui.button("Cancel").clicked() {
-                action = Some(Action::CloseSession);
-            }
-        }),
-        Status::Reconnecting { attempt, maximum } => card(ui, &mut |ui| {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(format!(
-                    "Connection lost, reconnecting ({attempt} of {maximum})…"
-                ));
-            });
-            if ui.button("Disconnect").clicked() {
-                action = Some(Action::CloseSession);
-            }
-        }),
-        Status::UntrustedCertificate {
-            endpoint,
-            fingerprint,
-        } => card(ui, &mut |ui| {
-            ui.label(
-                RichText::new("Unknown server certificate")
-                    .size(16.0)
-                    .strong(),
-            );
-            ui.add_space(theme::SPACING_SM);
-            ui.label(format!(
-                "The identity of {endpoint} cannot be verified. Compare the fingerprint with the one shown on the server before trusting it."
-            ));
-            ui.add_space(theme::SPACING_SM);
-            ui.label(
-                RichText::new(format_fingerprint(fingerprint))
-                    .font(FontId::monospace(12.0))
-                    .color(theme::TEXT_SECONDARY),
-            );
-            ui.add_space(theme::SPACING);
-            ui.horizontal(|ui| {
-                if ui.button(RichText::new("Always trust").strong()).clicked() {
-                    action = Some(Action::TrustCertificate {
-                        always: true,
-                        endpoint: endpoint.clone(),
-                        fingerprint: fingerprint.clone(),
-                    });
-                }
-                if ui.button("Trust once").clicked() {
-                    action = Some(Action::TrustCertificate {
-                        always: false,
-                        endpoint: endpoint.clone(),
-                        fingerprint: fingerprint.clone(),
-                    });
-                }
-                if ui.button("Cancel").clicked() {
-                    action = Some(Action::CloseSession);
-                }
-            });
-        }),
-        Status::Failed(message) => card(ui, &mut |ui| {
-            ui.label(
-                RichText::new("Connection failed")
-                    .size(16.0)
-                    .strong()
-                    .color(theme::ERROR),
-            );
-            ui.add_space(theme::SPACING_SM);
-            ui.label(message);
-            ui.add_space(theme::SPACING);
-            ui.horizontal(|ui| {
-                if ui.button(RichText::new("Try again").strong()).clicked() {
-                    action = Some(Action::Reconnect);
-                }
-                if ui.button("Close").clicked() {
-                    action = Some(Action::CloseSession);
-                }
-            });
-        }),
-        Status::Disconnected => card(ui, &mut |ui| {
-            ui.label(RichText::new("Disconnected").size(16.0).strong());
-            ui.add_space(theme::SPACING);
-            ui.horizontal(|ui| {
-                if ui.button(RichText::new("Reconnect").strong()).clicked() {
-                    action = Some(Action::Reconnect);
-                }
-                if ui.button("Close").clicked() {
-                    action = Some(Action::CloseSession);
-                }
-            });
-        }),
-    }
-    action
+        });
+    (action, copy)
 }
 
-/// The toolbar at the top edge, shown while the mouse is there.
+/// The toolbar at the top edge, shown while the mouse is at the handle or on the bar.
 fn toolbar(ctx: &egui::Context, active: &mut ActiveSession, agent: &Agent) -> Option<Action> {
     let content = ctx.content_rect();
     let hover = ctx.pointer_hover_pos();
-    let near_top = hover.is_some_and(|pos| pos.y <= content.top() + TOOLBAR_REVEAL);
+    // Only the strip above the bar reveals it, so the remote's own top edge stays usable.
+    let half = active.toolbar_width * 0.5 + 24.0;
+    let near_top = hover.is_some_and(|pos| {
+        pos.y <= content.top() + TOOLBAR_REVEAL && (pos.x - content.center().x).abs() <= half
+    });
     let over_bar = hover
         .zip(active.toolbar)
         .is_some_and(|(pos, bar)| bar.expand(8.0).contains(pos));
     if !near_top && !over_bar {
         active.toolbar = None;
+        // A handle shows where the toolbar is.
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("toolbar_handle"),
+        ));
+        painter.rect_filled(
+            Rect::from_center_size(
+                pos2(content.center().x, content.top() + 3.0),
+                vec2(40.0, 4.0),
+            ),
+            2.0,
+            theme::OVERLAY_BORDER,
+        );
         return None;
     }
     let mut action = None;
@@ -1034,95 +1430,192 @@ fn toolbar(ctx: &egui::Context, active: &mut ActiveSession, agent: &Agent) -> Op
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_TOP, vec2(0.0, 6.0))
         .show(ctx, |ui| {
-            Frame::new()
-                .fill(theme::OVERLAY_BG)
-                .stroke(Stroke::new(1.0, theme::OVERLAY_BORDER))
-                .corner_radius(CornerRadius::same(theme::RADIUS as u8))
-                .inner_margin(Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(active.session.profile.display_name()).strong());
-                        ui.separator();
-                        let label = if active.fullscreen {
-                            "Exit full screen"
-                        } else {
-                            "Full screen"
-                        };
-                        if ui.button(label).on_hover_text("Ctrl+Alt+Enter").clicked() {
-                            active.fullscreen = !active.fullscreen;
-                            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(active.fullscreen));
-                        }
-                        if ui.button("Ctrl+Alt+Del").clicked() {
-                            active.send_combination("ctrl+alt+Delete");
-                        }
-                        if ui.button("Win").clicked() {
-                            active.send_combination("super");
-                        }
-                        ui.separator();
-                        let (label, hint) = if agent.is_enabled() {
-                            (
-                                "Stop agent",
-                                "The agent may control this desktop. Click to stop it.",
-                            )
-                        } else {
-                            (
-                                "Allow agent",
-                                "The agent is paused. Click to let it control this desktop again.",
-                            )
-                        };
-                        if ui.button(label).on_hover_text(hint).clicked() {
-                            agent.set_enabled(!agent.is_enabled());
-                        }
-                        if ui.button("Connect Claude…").clicked() {
-                            action = Some(Action::ShowClaudeSetup);
-                        }
-                        if let Some(folder) = &active.session.shared_folder
-                            && ui
-                                .button("Shared folder")
-                                .on_hover_text(format!(
-                                    "{} on this computer is {} on the remote one.",
-                                    folder.display(),
-                                    drive::REMOTE_PATH
-                                ))
-                                .clicked()
-                        {
-                            drive::reveal(folder);
-                        }
-                        ui.separator();
-                        if ui.button("Disconnect").clicked() {
-                            action = Some(Action::CloseSession);
-                        }
-                    });
+            ui::overlay_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.add_space(2.0);
+                    ui::dot(ui, theme::SUCCESS);
+                    let name = active.session.profile.display_name();
+                    let width = ui
+                        .painter()
+                        .layout_no_wrap(name.to_owned(), FontId::proportional(12.5), theme::TEXT)
+                        .size()
+                        .x
+                        .min(180.0)
+                        + 4.0;
+                    ui.allocate_ui_with_layout(
+                        vec2(width, 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(name).size(12.5).strong())
+                                    .truncate(),
+                            );
+                        },
+                    );
+                    ui::separator(ui);
+                    let (icon, label) = if active.fullscreen {
+                        (Icon::Restore, "Exit full screen")
+                    } else {
+                        (Icon::Maximize, "Full screen")
+                    };
+                    if ui::icon_button(ui, icon, label, false, &format!("{label} (Ctrl+Alt+Enter)"))
+                        .clicked()
+                    {
+                        active.fullscreen = !active.fullscreen;
+                        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(active.fullscreen));
+                    }
+                    if ui::icon_button(
+                        ui,
+                        Icon::Keyboard,
+                        "Ctrl+Alt+Del",
+                        false,
+                        "Send Ctrl+Alt+Del",
+                    )
+                    .clicked()
+                    {
+                        active.send_combination("ctrl+alt+Delete");
+                    }
+                    if ui::icon_button(ui, Icon::WindowsKey, "Win", false, "Press the Windows key")
+                        .clicked()
+                    {
+                        active.send_combination("super");
+                    }
+                    if let Some(folder) = &active.session.shared_folder
+                        && ui::icon_button(
+                            ui,
+                            Icon::FolderOpen,
+                            "Shared folder",
+                            false,
+                            &format!(
+                                "Shared folder: {} on this computer is {} on the remote one.",
+                                folder.display(),
+                                drive::REMOTE_PATH
+                            ),
+                        )
+                        .clicked()
+                    {
+                        drive::reveal(folder);
+                    }
+                    ui::separator(ui);
+                    let clicked = if agent.is_enabled() {
+                        ui::icon_button(
+                            ui,
+                            Icon::Pause,
+                            "Stop agent",
+                            false,
+                            "Stop agent: the agent may control this desktop until you stop it.",
+                        )
+                    } else {
+                        ui::icon_button(
+                            ui,
+                            Icon::Play,
+                            "Allow agent",
+                            true,
+                            "Allow agent: it is paused and may not control this desktop.",
+                        )
+                    };
+                    if clicked.clicked() {
+                        agent.set_enabled(!agent.is_enabled());
+                    }
+                    if ui::icon_button(ui, Icon::Agent, "Connect Claude…", false, "Connect Claude…")
+                        .clicked()
+                    {
+                        action = Some(Action::ShowClaudeSetup);
+                    }
+                    ui::separator(ui);
+                    if Button::new("Disconnect", Kind::Danger)
+                        .icon(Icon::Power)
+                        .show(ui)
+                        .clicked()
+                    {
+                        action = Some(Action::CloseSession);
+                    }
                 });
+            });
         });
-    active.toolbar = Some(response.response.rect);
+    let rect = response.response.rect;
+    active.toolbar = Some(rect);
+    active.toolbar_width = rect.width();
+    active.overlays.push(rect);
     action
 }
 
-/// While the agent acts: what is happening and a button to stop it.
-fn agent_bar(ctx: &egui::Context, agent: &Agent) -> Option<Rect> {
-    if !agent.active_within(AGENT_SHOWN_FOR) {
+/// At the bottom: while the agent acts, what happens and how to stop it; while it is paused,
+/// how to allow it again.
+fn agent_overlay(ctx: &egui::Context, agent: &Agent) -> Option<Rect> {
+    let acting = agent.active_within(AGENT_SHOWN_FOR);
+    if !acting && agent.is_enabled() {
         return None;
     }
+    let frame = if acting {
+        ui::overlay_frame().stroke(Stroke::new(1.0, theme::AGENT))
+    } else {
+        ui::overlay_frame()
+    };
     let response = egui::Area::new(egui::Id::unique("agent_bar"))
         .order(egui::Order::Foreground)
         .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -10.0))
         .show(ctx, |ui| {
-            Frame::new()
-                .fill(theme::OVERLAY_BG)
-                .stroke(Stroke::new(1.0, theme::AGENT))
-                .corner_radius(CornerRadius::same(theme::RADIUS as u8))
-                .inner_margin(Margin::symmetric(10, 5))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.colored_label(theme::AGENT, "Agent is in control");
-                        if ui.button("Stop agent").clicked() {
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_space(2.0);
+                    if acting {
+                        ui::dot(ui, theme::AGENT);
+                        ui.label(
+                            RichText::new("Agent is in control")
+                                .size(12.5)
+                                .color(theme::AGENT),
+                        );
+                        if Button::new("Stop agent", Kind::Secondary)
+                            .icon(Icon::Pause)
+                            .show(ui)
+                            .clicked()
+                        {
                             agent.set_enabled(false);
                         }
-                    });
+                    } else {
+                        ui::dot(ui, theme::WARNING);
+                        ui.label(
+                            RichText::new("Agent paused")
+                                .size(12.5)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        if Button::new("Allow", Kind::Secondary)
+                            .icon(Icon::Play)
+                            .show(ui)
+                            .on_hover_text("Let the agent control this desktop again")
+                            .clicked()
+                        {
+                            agent.set_enabled(true);
+                        }
+                    }
                 });
+            });
         });
     Some(response.response.rect)
+}
+
+/// A notice over the desktop, such as a shared folder that is not available. Returns its rect
+/// and whether it was dismissed.
+fn notice_chip(ctx: &egui::Context, notice: &str) -> (Rect, bool) {
+    let mut dismissed = false;
+    let response = egui::Area::new(egui::Id::unique("notice"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::LEFT_BOTTOM, vec2(10.0, -10.0))
+        .show(ctx, |ui| {
+            ui::overlay_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui::status_pill(ui, Severity::Warning, notice);
+                    dismissed =
+                        ui::sized_icon_button(ui, Icon::Close, "Dismiss", false, "Dismiss", 20.0)
+                            .clicked();
+                });
+            });
+        });
+    (response.response.rect, dismissed)
 }
 
 /// `rdpilot-mcp`, installed next to this program.
@@ -1138,41 +1631,13 @@ fn claude_bridge_path() -> std::path::PathBuf {
         .unwrap_or_else(|| name.into())
 }
 
-fn chip(ui: &egui::Ui, anchor: Pos2, align: Align2, text: &str) {
-    let painter = ui.painter();
-    let galley = painter.layout_no_wrap(
-        text.to_owned(),
-        FontId::proportional(12.0),
-        theme::TEXT_SECONDARY,
-    );
-    let rect = align.anchor_size(anchor, galley.size() + vec2(12.0, 6.0));
-    painter.rect_filled(
-        rect,
-        CornerRadius::same(theme::RADIUS_SM as u8),
-        theme::OVERLAY_CHIP_BG,
-    );
-    painter.galley(rect.min + vec2(6.0, 3.0), galley, theme::TEXT_SECONDARY);
-}
-
-fn banner(ui: &mut egui::Ui, text: &str, color: Color32, fill: Color32, border: Color32) {
-    Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(theme::RADIUS as u8))
-        .inner_margin(Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.colored_label(color, text);
-        });
-}
-
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        if self.editor.is_some() || self.prompt.is_some() || self.show_claude_setup {
+        if self.modal_open() {
             return;
         }
-        // While the agent sends input, the human's input is not forwarded (the toolbar and the
-        // agent's stop button keep working).
+        // While the agent sends input, the human's new input is not forwarded; releases still
+        // are, so nothing stays pressed (the toolbar and the agent's stop button keep working).
         let agent_busy = self.agent.is_busy();
         let Some(active) = self.active.as_mut() else {
             return;
@@ -1193,8 +1658,8 @@ impl eframe::App for App {
             return;
         };
         let typing_locally = ctx.egui_wants_keyboard_input();
-        let overlays = [active.toolbar, active.agent_bar];
-        let over_toolbar = |pos: Pos2| overlays.iter().flatten().any(|bar| bar.contains(pos));
+        let overlays = std::mem::take(&mut active.overlays);
+        let over_overlay = |pos: Pos2| overlays.iter().any(|rect| rect.contains(pos));
 
         raw_input.events.retain(|event| match event {
             Event::Key {
@@ -1211,7 +1676,9 @@ impl eframe::App for App {
                     toggle_fullscreen = true;
                     return false;
                 }
-                if let Some(scancode) = input::scancode(physical_key.unwrap_or(*key)) {
+                if let Some(scancode) = input::scancode(physical_key.unwrap_or(*key))
+                    && (!*pressed || !agent_busy)
+                {
                     events.extend(active.keys.key(scancode, *pressed));
                 }
                 false
@@ -1220,7 +1687,8 @@ impl eframe::App for App {
                 typing_locally
             }
             Event::PointerMoved(pos) => {
-                if !over_toolbar(*pos)
+                if !agent_busy
+                    && !over_overlay(*pos)
                     && let Some((x, y)) = surface.desktop_position(*pos).or_else(|| {
                         // Keep following a drag that leaves the desktop.
                         (!active.buttons.is_empty()).then(|| surface.clamped(*pos))
@@ -1240,7 +1708,7 @@ impl eframe::App for App {
             } => {
                 let button = MouseButton::from_egui(*button);
                 if *pressed {
-                    if over_toolbar(*pos) {
+                    if agent_busy || over_overlay(*pos) {
                         return true;
                     }
                     let Some((x, y)) = surface.desktop_position(*pos) else {
@@ -1260,9 +1728,12 @@ impl eframe::App for App {
                 }
             }
             Event::MouseWheel { unit, delta, .. } => {
+                if agent_busy {
+                    return false;
+                }
                 let Some((x, y)) = active.last_mouse.filter(|_| {
                     ctx.pointer_hover_pos()
-                        .is_some_and(|pos| surface.rect.contains(pos) && !over_toolbar(pos))
+                        .is_some_and(|pos| surface.rect.contains(pos) && !over_overlay(pos))
                 }) else {
                     return true;
                 };
@@ -1277,20 +1748,18 @@ impl eframe::App for App {
             }
             _ => true,
         });
+        active.overlays = overlays;
         if toggle_fullscreen {
             active.fullscreen = !active.fullscreen;
             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(active.fullscreen));
-        }
-        if agent_busy {
-            events.clear();
         }
         if !events.is_empty() {
             active.session.try_send(events);
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Here rather than in `ui`, which does not run while the window is minimized.
         if let Some(again) = self
             .active
             .as_mut()
@@ -1298,6 +1767,16 @@ impl eframe::App for App {
             .and_then(NativeClipboard::poll)
         {
             ctx.request_repaint_after(again);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if self.active.is_none()
+            && !self.modal_open()
+            && ctx.input_mut(|input| input.consume_shortcut(&NEW_CONNECTION))
+        {
+            self.editor = Some(Editor::new(Profile::default(), true));
         }
         if self.active.is_some() {
             if let Some(action) = self.session_view(ui) {
@@ -1308,6 +1787,7 @@ impl eframe::App for App {
         }
         self.editor_dialog(&ctx);
         self.password_dialog(&ctx);
+        self.delete_dialog(&ctx);
         self.claude_setup_dialog(&ctx);
     }
 

@@ -27,6 +27,11 @@ const TYPE_CHUNK: usize = 64;
 const MAX_WAIT: f64 = 300.0;
 /// How long the Run dialog may take to appear.
 const RUN_DIALOG_TIMEOUT: Duration = Duration::from_secs(2);
+/// Smallest change, in desktop pixels, that counts as the Run dialog opening (it is about
+/// 400 × 200 at 100 %), so a blinking caret or the clock does not.
+const RUN_DIALOG_MIN: (u32, u32) = (240, 100);
+/// How often a long wait checks whether the user stopped the agent.
+const STOP_CHECK: Duration = Duration::from_millis(200);
 
 /// Why an action stopped early.
 enum Stop {
@@ -130,6 +135,8 @@ impl Agent {
     pub fn set_enabled(&self, enabled: bool) {
         if !enabled {
             self.generation.fetch_add(1, Ordering::SeqCst);
+            // The "agent is in control" frame goes away at once.
+            *lock(&self.last_action) = None;
         }
         self.enabled.store(enabled, Ordering::SeqCst);
         self.repaint();
@@ -456,9 +463,17 @@ impl Agent {
             let open_run = Combination::parse("super+r", layout).expect("a valid combination");
             self.send(session, generation, open_run.tap_events())
                 .await?;
-            // Only type when something opened; otherwise the command could land in any window.
+            // Only type when something dialog-sized opened; otherwise the command could land in
+            // any window.
             let opened = tokio::time::timeout(RUN_DIALOG_TIMEOUT, async {
-                while session.framebuffer.lock().changed_since(before).is_none() {
+                while !session
+                    .framebuffer
+                    .lock()
+                    .changed_since(before)
+                    .is_some_and(|rect| {
+                        rect.width >= RUN_DIALOG_MIN.0 && rect.height >= RUN_DIALOG_MIN.1
+                    })
+                {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             })
@@ -477,8 +492,12 @@ impl Agent {
                     Duration::from_secs(2),
                 )
                 .await;
-            self.send(session, generation, type_events(powershell::BOOTSTRAP))
-                .await?;
+            self.send(
+                session,
+                generation,
+                type_events(&powershell::bootstrap(&id)),
+            )
+            .await?;
             let enter = Combination::parse("Return", layout).expect("a valid key");
             self.send(session, generation, enter.tap_events()).await?;
         }
@@ -487,14 +506,17 @@ impl Agent {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             self.check(generation)?;
-            let changed = tokio::time::timeout_at(deadline, changes.changed()).await;
-            match changed {
-                Err(_) => {
-                    return Ok(Response::error(format!(
-                        "No result from PowerShell after {} seconds. It may still be running, be blocked by policy, or the Run dialog did not accept the command. Take a screenshot to check.",
-                        timeout.as_secs()
-                    )));
-                }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(Response::error(format!(
+                    "No result from PowerShell after {} seconds. It may still be running, be blocked by policy, or the Run dialog did not accept the command. Take a screenshot to check.",
+                    timeout.as_secs()
+                )));
+            }
+            // Short slices, so that stopping the agent ends the wait at once.
+            let slice = (deadline - now).min(STOP_CHECK);
+            match tokio::time::timeout(slice, changes.changed()).await {
+                Err(_) => continue,
                 Ok(Err(_)) => return Err(Stop::Closed),
                 Ok(Ok(())) => {}
             }
@@ -600,16 +622,24 @@ impl Agent {
             None => None,
         };
         let cursor = cursor(session);
-        let rendered = {
-            let fb = session.framebuffer.lock();
-            screenshot::render(
-                &fb,
-                desktop_region,
-                cursor.as_ref().map(|(image, x, y)| (image, *x, *y)),
-                space.width,
-                space.height,
-                region.is_some(),
-            )
+        // Only the copy happens under the lock; scaling and encoding would stall the screen.
+        let capture = screenshot::Capture::take(&session.framebuffer.lock(), desktop_region);
+        let rendered = match capture {
+            Ok(capture) => {
+                let (width, height, upscale) = (space.width, space.height, region.is_some());
+                tokio::task::spawn_blocking(move || {
+                    screenshot::render(
+                        capture,
+                        cursor.as_ref().map(|(image, x, y)| (image, *x, *y)),
+                        width,
+                        height,
+                        upscale,
+                    )
+                })
+                .await
+                .unwrap_or_else(|error| Err(screenshot::ScreenshotError::Failed(error.to_string())))
+            }
+            Err(error) => Err(error),
         };
         match rendered {
             Ok(shot) => {

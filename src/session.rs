@@ -12,6 +12,7 @@ use ironrdp_graphics::pointer::DecodedPointer;
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_pdu::rdp::client_info::PerformanceFlags;
+use ironrdp_session::GracefulDisconnectReason;
 use smallvec::SmallVec;
 use tokio::runtime::Handle;
 use tracing::{debug, info, warn};
@@ -62,9 +63,12 @@ pub enum Status {
     UntrustedCertificate {
         endpoint: String,
         fingerprint: String,
+        /// The fingerprint accepted before, when the certificate changed since.
+        pinned: Option<String>,
     },
     Failed(String),
-    Disconnected,
+    /// The session ended; the reason, unless the user ended it.
+    Disconnected(Option<String>),
 }
 
 impl Status {
@@ -75,7 +79,7 @@ impl Status {
     pub fn is_finished(&self) -> bool {
         matches!(
             self,
-            Self::UntrustedCertificate { .. } | Self::Failed(_) | Self::Disconnected
+            Self::UntrustedCertificate { .. } | Self::Failed(_) | Self::Disconnected(_)
         )
     }
 }
@@ -97,9 +101,6 @@ pub struct SessionState {
     pub pointer_version: u64,
     /// Last known cursor position in desktop pixels.
     pub pointer_position: Option<(u16, u16)>,
-    pub logged_in: bool,
-    /// Last logon problem the server reported.
-    pub logon_message: Option<String>,
 }
 
 impl Default for SessionState {
@@ -109,8 +110,6 @@ impl Default for SessionState {
             pointer: Pointer::Default,
             pointer_version: 0,
             pointer_position: None,
-            logged_in: false,
-            logon_message: None,
         }
     }
 }
@@ -140,6 +139,7 @@ impl Session {
         let seen_certificate = Arc::new(Mutex::new(None::<String>));
         let profile = config.profile.clone();
         let endpoint = profile.endpoint();
+        let pinned = config.accepted_certificate.clone();
 
         let mut shared_folder = config.shared_folder.clone();
         let rdpdr =
@@ -210,8 +210,14 @@ impl Session {
             let repaint = Arc::new(repaint);
             runtime.spawn(async move {
                 while let Some(event) = output.recv().await {
-                    let finished =
-                        handle_output(event, &state, &framebuffer, &seen_certificate, &endpoint);
+                    let finished = handle_output(
+                        event,
+                        &state,
+                        &framebuffer,
+                        &seen_certificate,
+                        &endpoint,
+                        pinned.as_deref(),
+                    );
                     repaint();
                     if finished {
                         break;
@@ -219,7 +225,7 @@ impl Session {
                 }
                 let mut state = lock(&state);
                 if !state.status.is_finished() {
-                    state.status = Status::Disconnected;
+                    state.status = Status::Disconnected(None);
                 }
                 drop(state);
                 repaint();
@@ -412,13 +418,13 @@ fn handle_output(
     framebuffer: &SharedFramebuffer,
     seen_certificate: &Mutex<Option<String>>,
     endpoint: &str,
+    pinned: Option<&str>,
 ) -> bool {
     match event {
         RdpOutputEvent::Connected | RdpOutputEvent::AutoReconnected => {
             info!("connected");
             lock(state).status = Status::Connected;
         }
-        RdpOutputEvent::LoginComplete => lock(state).logged_in = true,
         RdpOutputEvent::Image {
             buffer,
             width,
@@ -460,10 +466,7 @@ fn handle_output(
             };
             let _ = response.send(AutoReconnectDecision::Continue);
         }
-        RdpOutputEvent::LogonError(info) => {
-            warn!(?info, "logon problem");
-            lock(state).logon_message = Some(format!("{info:?}"));
-        }
+        RdpOutputEvent::LogonError(info) => warn!(?info, "logon problem"),
         RdpOutputEvent::ConnectionFailure(error) => {
             let seen = seen_certificate
                 .lock()
@@ -474,6 +477,7 @@ fn handle_output(
                 Some(fingerprint) => Status::UntrustedCertificate {
                     endpoint: endpoint.to_owned(),
                     fingerprint,
+                    pinned: pinned.map(str::to_owned),
                 },
                 None => Status::Failed(describe_failure(&error.to_string())),
             };
@@ -485,7 +489,13 @@ fn handle_output(
                 state.status = match result {
                     Ok(reason) => {
                         info!(?reason, "session ended");
-                        Status::Disconnected
+                        Status::Disconnected(match reason {
+                            GracefulDisconnectReason::UserInitiated => None,
+                            GracefulDisconnectReason::ServerInitiated => {
+                                Some("The remote computer ended the session.".to_owned())
+                            }
+                            GracefulDisconnectReason::Other(reason) => Some(reason),
+                        })
                     }
                     Err(error) => Status::Failed(describe_failure(&error.to_string())),
                 };

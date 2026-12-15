@@ -429,8 +429,9 @@ async fn powershell_runs_through_the_run_dialog_and_the_clipboard() {
                 }) => {}
                 Input::Keyboard(KeyboardEvent::Pressed { code: 0x13, .. }) if !dialog_open => {
                     dialog_open = true;
+                    // Dialog-sized, as the agent ignores small changes such as a caret.
                     updates
-                        .send(DisplayUpdate::Bitmap(bitmap(10, 150, 120, 40, |_, _| {
+                        .send(DisplayUpdate::Bitmap(bitmap(10, 90, 260, 100, |_, _| {
                             0x00_F0_F0_F0
                         })))
                         .unwrap();
@@ -461,7 +462,6 @@ async fn powershell_runs_through_the_run_dialog_and_the_clipboard() {
     let typed = tokio::task::spawn_blocking(move || windows.join().unwrap())
         .await
         .unwrap();
-    assert_eq!(typed, rdpilot::powershell::BOOTSTRAP);
 
     // "PowerShell" pastes the script and answers.
     server_clipboard.paste();
@@ -480,6 +480,9 @@ async fn powershell_runs_through_the_run_dialog_and_the_clipboard() {
         .next()
         .unwrap()
         .to_owned();
+    // The typed command runs the clipboard only while it holds this script.
+    assert_eq!(typed, rdpilot::powershell::bootstrap(&id));
+    assert!(script.starts_with(&format!("#rdpilot:{id}\r\n")));
     server_clipboard.offer(&format!("RDPILOT:{id}:ok\r\nMonday, 14 December 2026\r\n"));
 
     let result = tokio::time::timeout(Duration::from_secs(20), call)

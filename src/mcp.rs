@@ -504,7 +504,7 @@ impl Bridge {
     }
 
     #[tool(
-        description = "Run a PowerShell script on the remote computer and return its output. Faster and more exact than reading the screen, for example to read files, settings or processes. Nothing is installed: rdpilot opens the Run dialog (Win+R) and passes the script through the clipboard, so the remote clipboard is overwritten and a window may flash. Fails if the server blocks clipboard redirection or the Run dialog."
+        description = "Run a PowerShell script on the remote computer and return its output. Faster and more exact than reading the screen, for example to read files, settings or processes. Nothing is installed: rdpilot opens the Run dialog (Win+R) and passes the script through the clipboard, so the remote clipboard is overwritten (and with it the user's local clipboard, which rdpilot keeps in sync) and a window may flash. Fails if the server blocks clipboard redirection or the Run dialog."
     )]
     async fn run_powershell(
         &self,

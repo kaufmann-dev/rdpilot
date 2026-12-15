@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use egui::Key;
 use ironrdp_pdu::input::MousePdu;
-use ironrdp_pdu::input::fast_path::{FastPathInputEvent, SynchronizeFlags};
+use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_pdu::input::mouse::PointerFlags;
 use ironrdp_pdu::input::mouse_x::{MouseXPdu, PointerXFlags};
 
@@ -292,11 +292,6 @@ impl WheelAccumulator {
         self.horizontal -= horizontal;
         (vertical as i32, horizontal as i32)
     }
-}
-
-/// The lock key state to synchronize when the window gains focus.
-pub fn sync_event(modifiers: SynchronizeFlags) -> FastPathInputEvent {
-    FastPathInputEvent::SyncEvent(modifiers)
 }
 
 #[cfg(test)]

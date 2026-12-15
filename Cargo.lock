@@ -5141,6 +5141,7 @@ dependencies = [
  "ironrdp-rdpdr",
  "ironrdp-rdpdr-native",
  "ironrdp-server",
+ "ironrdp-session",
  "ironrdp-tls",
  "keyring",
  "objc2 0.6.5",

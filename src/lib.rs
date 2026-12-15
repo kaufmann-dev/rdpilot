@@ -16,3 +16,4 @@ pub mod render;
 pub mod screenshot;
 pub mod session;
 pub mod theme;
+pub mod ui;

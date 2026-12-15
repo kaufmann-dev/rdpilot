@@ -2,10 +2,18 @@
 //! the clipboard, the Run dialog starts a hidden PowerShell that executes it, and the output
 //! comes back on the clipboard, marked so it can be told apart from anything else copied.
 
-/// Typed into the Run dialog (which takes at most 259 characters).
-pub const BOOTSTRAP: &str = r#"powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command "iex (Get-Clipboard -Raw)""#;
-
+/// First line of every script; the bootstrap runs the clipboard only when it starts with it.
+const SCRIPT_MARKER: &str = "#rdpilot:";
+/// Start of the result that the script puts on the clipboard.
 const MARKER: &str = "RDPILOT:";
+
+/// Typed into the Run dialog (which takes at most 259 characters). It runs the clipboard only
+/// if it still holds run `id`'s script, not whatever was copied in the meantime.
+pub fn bootstrap(id: &str) -> String {
+    format!(
+        r#"powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command "$s=Get-Clipboard -Raw;if($s -like '{SCRIPT_MARKER}{id}*'){{iex $s}}""#
+    )
+}
 
 /// Longest output returned to the agent.
 pub const MAX_OUTPUT: usize = 100_000;
@@ -28,7 +36,8 @@ pub fn wrap(script: &str, id: &str) -> String {
         .strip_prefix("'@")
         .map_or(script.clone(), |rest| format!(" '@{rest}"));
     let wrapper = format!(
-        "$rdpilotFailed = @{{ value = $false }}\n\
+        "{SCRIPT_MARKER}{id}\n\
+         $rdpilotFailed = @{{ value = $false }}\n\
          $rdpilotOutput = & {{\n\
          \x20   try {{\n\
          \x20       $rdpilotBlock = [scriptblock]::Create(@'\n\
@@ -86,8 +95,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bootstrap_fits_the_run_dialog() {
-        assert!(BOOTSTRAP.len() < 259);
+    fn bootstrap_fits_the_run_dialog_and_checks_the_script() {
+        let id = new_id();
+        let bootstrap = bootstrap(&id);
+        assert!(bootstrap.len() < 259, "{} characters", bootstrap.len());
+        assert!(bootstrap.contains(&format!("-like '#rdpilot:{id}*'")));
+        assert!(wrap("Get-Date", &id).starts_with(&format!("#rdpilot:{id}\r\n")));
     }
 
     #[test]
