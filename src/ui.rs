@@ -301,7 +301,7 @@ fn paint_brand_mark(painter: &Painter, rect: Rect) {
     let wing = q(396.0, 311.0);
     painter.add(Shape::closed_line(
         vec![tip, heel, notch, tail_left, tail_right, notch_right, wing],
-        Stroke::new(r(22.0).max(1.0), outline),
+        Stroke::new(r(24.0 / 1.12).max(1.0), outline),
     ));
     let seam = Stroke::new(0.6, amber);
     for piece in [
