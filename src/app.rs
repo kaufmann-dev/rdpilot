@@ -1640,6 +1640,32 @@ fn notice_chip(ctx: &egui::Context, notice: &str) -> (Rect, bool) {
     (response.response.rect, dismissed)
 }
 
+/// Copy, cut and paste for the app's own text fields. The window delivers Ctrl+C, Ctrl+X and
+/// Ctrl+V (Cmd on macOS) as plain keys so that they reach the remote computer; while a text
+/// field here has the focus, they become copy and cut again. Returns whether a paste was asked
+/// for, which the window answers with the clipboard's text.
+fn local_clipboard_shortcuts(events: &mut [Event]) -> bool {
+    let mut paste = false;
+    for event in events {
+        if let Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } = event
+            && modifiers.command_only()
+        {
+            match key {
+                Key::C => *event = Event::Copy,
+                Key::X => *event = Event::Cut,
+                Key::V => paste = true,
+                _ => {}
+            }
+        }
+    }
+    paste
+}
+
 /// `rdpilot-mcp`, installed next to this program.
 fn claude_bridge_path() -> std::path::PathBuf {
     let name = if cfg!(windows) {
@@ -1655,6 +1681,9 @@ fn claude_bridge_path() -> std::path::PathBuf {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        if ctx.egui_wants_keyboard_input() && local_clipboard_shortcuts(&mut raw_input.events) {
+            ctx.send_viewport_cmd(ViewportCommand::RequestPaste);
+        }
         if self.modal_open() {
             if let Some(active) = self.active.as_mut() {
                 let release = active.release_everything();
@@ -1823,5 +1852,44 @@ impl eframe::App for App {
         if let Some(active) = self.active.take() {
             self.close(active);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn clipboard_shortcuts_work_in_local_text_fields() {
+        let mut events = vec![
+            key(Key::C, Modifiers::COMMAND),
+            key(Key::X, Modifiers::COMMAND),
+            key(Key::S, Modifiers::COMMAND),
+            key(Key::C, Modifiers::NONE),
+        ];
+        assert!(!local_clipboard_shortcuts(&mut events));
+        assert!(matches!(events[0], Event::Copy));
+        assert!(matches!(events[1], Event::Cut));
+        assert!(matches!(events[2], Event::Key { key: Key::S, .. }));
+        assert!(matches!(events[3], Event::Key { key: Key::C, .. }));
+        assert!(local_clipboard_shortcuts(&mut [key(
+            Key::V,
+            Modifiers::COMMAND
+        )]));
+        // Ctrl+Shift+V is not a paste.
+        assert!(!local_clipboard_shortcuts(&mut [key(
+            Key::V,
+            Modifiers::COMMAND | Modifiers::SHIFT
+        )]));
     }
 }

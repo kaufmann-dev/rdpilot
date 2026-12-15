@@ -49,6 +49,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         centered: true,
         // Dithering would add noise to the remote desktop's pixels.
         dithering: false,
+        // Ctrl+C, Ctrl+X and Ctrl+V arrive as keys, so they reach the remote computer; the app
+        // turns them back into copy, cut and paste for its own text fields.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
