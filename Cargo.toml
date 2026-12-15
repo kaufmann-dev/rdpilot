@@ -25,7 +25,7 @@ anyhow = "1"
 base64 = "0.22"
 bytemuck = { version = "1.25", features = ["derive"] }
 directories = "6.0.0"
-eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "system_fonts", "wayland", "x11", "wgpu_no_default_features"] }
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "system_fonts", "wayland", "x11", "wgpu_no_default_features"] }
 egui = { version = "0.38.0", default-features = false }
 egui-wgpu = { version = "0.38.0", default-features = false }
 fast_image_resize = "6.2"
