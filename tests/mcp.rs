@@ -281,17 +281,28 @@ async fn agent_sees_and_controls_the_remote_desktop() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn screenshot_waits_for_the_screen_to_settle() {
     let fixture = setup().await;
+    // The "application" redraws a little after the click reaches it. Timed from the server, so
+    // the test does not depend on how fast the tool call's answer travels back.
+    let sender = fixture.server.updates.lock().unwrap().clone().unwrap();
+    let (tap, inputs) = std::sync::mpsc::channel::<Input>();
+    fixture.server.input_tap.lock().unwrap().replace(tap);
+    std::thread::spawn(move || {
+        while let Ok(event) = inputs.recv_timeout(Duration::from_secs(10)) {
+            if matches!(
+                event,
+                Input::Mouse(MouseEvent::Button { pressed: false, .. })
+            ) {
+                std::thread::sleep(Duration::from_millis(150));
+                let _ = sender.send(DisplayUpdate::Bitmap(bitmap(200, 100, 40, 40, |_, _| {
+                    0x00_FF_00_00
+                })));
+                break;
+            }
+        }
+    });
     fixture
         .ok_text("left_click", json!({ "coordinate": [100, 100] }))
         .await;
-    // The "application" redraws a little after the click.
-    let sender = fixture.server.updates.lock().unwrap().clone().unwrap();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(150));
-        let _ = sender.send(DisplayUpdate::Bitmap(bitmap(200, 100, 40, 40, |_, _| {
-            0x00_FF_00_00
-        })));
-    });
     let shot = fixture.image("screenshot", json!({})).await;
     assert_eq!(
         shot.get_pixel(220, 120).0,

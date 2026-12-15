@@ -14,10 +14,10 @@ use ironrdp_cliprdr::pdu::{
 use ironrdp_core::{IntoOwned as _, impl_as_any};
 use ironrdp_pdu::rdp::capability_sets::BitmapCodecs;
 use ironrdp_server::{
-    BitmapUpdate, CliprdrServerFactory, Credentials, DesktopSize, DisplayContext, DisplayUpdate,
-    ExactMatchCredentialValidator, KeyboardEvent, MouseEvent, RdpServer, RdpServerDisplay,
-    RdpServerDisplayUpdates, RdpServerInputHandler, ServerEvent, ServerEventSender, ServerResult,
-    TlsIdentityCtx,
+    BitmapUpdate, CliprdrServerFactory, ConnectionSource, Credentials, DesktopSize, DisplayContext,
+    DisplayUpdate, ExactMatchCredentialValidator, IncomingConnection, KeyboardEvent, MouseEvent,
+    RdpServer, RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, ServerEvent,
+    ServerEventSender, ServerResult, TlsIdentityCtx, TransportTls,
 };
 use rdpilot::display::DesktopLayout;
 use rdpilot::profile::{Profile, Security, fingerprint};
@@ -101,7 +101,7 @@ pub enum Input {
     Mouse(MouseEvent),
 }
 
-/// Optionally receives a copy of the keyboard input as it arrives.
+/// Optionally receives a copy of the keyboard input and mouse buttons as they arrive.
 pub type InputTap = Arc<Mutex<Option<std::sync::mpsc::Sender<Input>>>>;
 
 struct InputHandler(std::sync::mpsc::Sender<Input>, InputTap);
@@ -130,6 +130,21 @@ impl RdpServerInputHandler for InputHandler {
     }
 
     fn mouse(&mut self, event: MouseEvent) {
+        if let Some(tap) = self.1.lock().unwrap().as_ref()
+            && let MouseEvent::Button {
+                x,
+                y,
+                button,
+                pressed,
+            } = &event
+        {
+            let _ = tap.send(Input::Mouse(MouseEvent::Button {
+                x: *x,
+                y: *y,
+                button: *button,
+                pressed: *pressed,
+            }));
+        }
         let _ = self.0.send(Input::Mouse(event));
     }
 }
@@ -262,12 +277,23 @@ pub struct Server {
     _certificates: tempfile::TempDir,
 }
 
-pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+/// The server's listening socket. It is bound before the server thread starts, so a client
+/// never connects before the server listens, however busy the computer is.
+struct Listener(tokio::net::TcpListener);
+
+#[async_trait::async_trait]
+impl ConnectionSource for Listener {
+    type Stream = tokio::net::TcpStream;
+
+    async fn accept(&mut self) -> std::io::Result<Option<IncomingConnection<Self::Stream>>> {
+        let (stream, peer) = self.0.accept().await?;
+        stream.set_nodelay(true)?;
+        Ok(Some(IncomingConnection::new(
+            stream,
+            TransportTls::Managed,
+            Some(peer),
+        )))
+    }
 }
 
 pub fn write_identity(folder: &Path) -> (TlsIdentityCtx, String) {
@@ -289,7 +315,9 @@ pub fn start_server() -> Server {
     }
     let certificates = tempfile::tempdir().unwrap();
     let (identity, fingerprint) = write_identity(certificates.path());
-    let port = free_port();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
     let updates: UpdateSlot = Arc::default();
     let (input_sender, input) = std::sync::mpsc::channel();
     let input_tap = InputTap::default();
@@ -323,7 +351,8 @@ pub fn start_server() -> Server {
                     },
                 ))))
                 .build();
-            let _ = server.run().await;
+            let mut listener = Listener(tokio::net::TcpListener::from_std(listener).unwrap());
+            let _ = server.serve(&mut listener).await;
         });
     });
     Server {
