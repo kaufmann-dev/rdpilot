@@ -51,12 +51,16 @@ fn picture(harness: &mut Harness<'_, App>, name: &str) {
     }
 }
 
-/// Opens the saved connection through the start screen and the password dialog.
-fn connect_through_ui(pixels_per_point: f32) -> Fixture {
+/// Opens the saved connection through the start screen and the password dialog; with
+/// `fixed_size`, the connection asks for a fixed desktop size.
+fn connect_through_ui(pixels_per_point: f32, fixed_size: bool) -> Fixture {
     let server = start_server();
     let settings = tempfile::tempdir().unwrap();
     let store = Store::at(settings.path());
-    let saved = profile(&server);
+    let saved = Profile {
+        fixed_size,
+        ..profile(&server)
+    };
     store.save_profiles(std::slice::from_ref(&saved)).unwrap();
     store
         .pin_certificate(&saved.endpoint(), &server.fingerprint)
@@ -108,7 +112,9 @@ fn connect_through_ui(pixels_per_point: f32) -> Fixture {
     }
 }
 
-fn assert_sharp(fixture: &mut Fixture) {
+/// Checks that every remote pixel fills exactly a `zoom` × `zoom` block of device pixels in the
+/// middle of the window, with the black canvas around it.
+fn assert_sharp(fixture: &mut Fixture, zoom: u32) {
     // Keep the remote cursor, which is drawn at the mouse, out of the compared area.
     fixture
         .harness
@@ -116,15 +122,17 @@ fn assert_sharp(fixture: &mut Fixture) {
     fixture.harness.run_steps(2);
     let picture = fixture.harness.render().unwrap();
     assert_eq!((picture.width(), picture.height()), WINDOW);
-    let left = (WINDOW.0 - u32::from(WIDTH)) / 2;
-    let top = (WINDOW.1 - u32::from(HEIGHT)) / 2;
+    let (width, height) = (u32::from(WIDTH) * zoom, u32::from(HEIGHT) * zoom);
+    let left = (WINDOW.0 - width) / 2;
+    let top = (WINDOW.1 - height) / 2;
     let mut wrong = Vec::new();
-    for y in 0..u32::from(HEIGHT) {
-        for x in 0..u32::from(WIDTH) {
+    for y in 0..height {
+        for x in 0..width {
             let [r, g, b, _] = picture.get_pixel(left + x, top + y).0;
             let shown = u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b);
-            if shown != pattern(x, y) {
-                wrong.push((x, y, shown, pattern(x, y)));
+            let sent = pattern(x / zoom, y / zoom);
+            if shown != sent {
+                wrong.push((x, y, shown, sent));
             }
         }
     }
@@ -142,23 +150,27 @@ fn assert_sharp(fixture: &mut Fixture) {
     );
     // Around the desktop is the black canvas, so nothing was stretched.
     assert_eq!(picture.get_pixel(left - 1, top + 10).0[..3], [0, 0, 0]);
-    assert_eq!(
-        picture.get_pixel(left + u32::from(WIDTH), top + 10).0[..3],
-        [0, 0, 0]
-    );
+    assert_eq!(picture.get_pixel(left + width, top + 10).0[..3], [0, 0, 0]);
 }
 
 #[test]
 fn desktop_is_shown_pixel_for_pixel() {
-    let mut fixture = connect_through_ui(1.0);
-    assert_sharp(&mut fixture);
+    let mut fixture = connect_through_ui(1.0, false);
+    assert_sharp(&mut fixture, 1);
 }
 
 #[test]
 fn hidpi_desktop_is_shown_pixel_for_pixel() {
     // At 200 % every remote pixel must still land on exactly one device pixel.
-    let mut fixture = connect_through_ui(2.0);
-    assert_sharp(&mut fixture);
+    let mut fixture = connect_through_ui(2.0, false);
+    assert_sharp(&mut fixture, 1);
+}
+
+#[test]
+fn fixed_size_desktop_is_shown_at_display_scaling() {
+    // A fixed desktop runs at 100 %, so at 200 % each remote pixel covers 2 × 2 device pixels.
+    let mut fixture = connect_through_ui(2.0, true);
+    assert_sharp(&mut fixture, 2);
 }
 
 #[test]
@@ -180,6 +192,15 @@ fn start_screen_offers_a_new_connection() {
     // Choosing TLS keeps the form open and explains it.
     harness.get_by_label("Save");
     harness.get_by_label_contains("you sign in at the Windows logon screen");
+    // A fixed desktop size says what it means for the agent's screenshots.
+    harness.get_by_label("Fixed").scroll_to_me();
+    harness.run();
+    harness.get_by_label("Fixed").click();
+    harness.run();
+    harness
+        .get_by_label_contains("Agent screenshots show every pixel as it is")
+        .scroll_to_me();
+    harness.run();
     picture(&mut harness, "editor.png");
 }
 
@@ -321,7 +342,7 @@ fn a_changed_certificate_is_shown_as_a_warning() {
 
 #[test]
 fn stopping_the_agent_shows_that_it_is_paused() {
-    let mut fixture = connect_through_ui(1.0);
+    let mut fixture = connect_through_ui(1.0, false);
     // The toolbar appears at the top edge above it.
     fixture
         .harness

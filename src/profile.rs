@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::screenshot::ScreenshotLimits;
+
 const KEYCHAIN_SERVICE: &str = "rdpilot";
 const PROFILES_FILE: &str = "profiles.toml";
 const KNOWN_HOSTS_FILE: &str = "known_hosts.toml";
@@ -64,6 +66,13 @@ pub struct Profile {
     pub share_folder: bool,
     #[serde(default = "default_true")]
     pub remember_password: bool,
+    /// Keeps the remote desktop at `desktop_size` and Windows at 100 % instead of following
+    /// the window, so agent screenshots need no scaling.
+    #[serde(default)]
+    pub fixed_size: bool,
+    /// Width and height of the remote desktop while `fixed_size` is on.
+    #[serde(default = "default_desktop_size")]
+    pub desktop_size: [u16; 2],
 }
 
 fn default_port() -> u16 {
@@ -72,6 +81,13 @@ fn default_port() -> u16 {
 
 fn default_true() -> bool {
     true
+}
+
+/// The largest screenshot `rdpilot-mcp` sends by default, so such a desktop is never scaled.
+fn default_desktop_size() -> [u16; 2] {
+    let limits = ScreenshotLimits::default();
+    let side = |value: u32| u16::try_from(value).unwrap_or(u16::MAX);
+    [side(limits.max_long), side(limits.max_short)]
 }
 
 /// The keyboard layout matching the system language: German for German locales, US otherwise.
@@ -103,6 +119,8 @@ impl Default for Profile {
             keyboard_layout: default_keyboard_layout(),
             share_folder: true,
             remember_password: true,
+            fixed_size: false,
+            desktop_size: default_desktop_size(),
         }
     }
 }
@@ -287,6 +305,8 @@ mod tests {
             username: "david".into(),
             security: Security::Tls,
             keyboard_layout: 0x0407,
+            fixed_size: true,
+            desktop_size: [1280, 800],
             ..Profile::default()
         };
         store.save_profiles(std::slice::from_ref(&profile)).unwrap();
@@ -326,5 +346,7 @@ mod tests {
         assert_eq!(parsed.profiles[0].port, 3389);
         assert_eq!(parsed.profiles[0].security, Security::Nla);
         assert!(parsed.profiles[0].share_folder);
+        assert!(!parsed.profiles[0].fixed_size);
+        assert_eq!(parsed.profiles[0].desktop_size, [1920, 1080]);
     }
 }

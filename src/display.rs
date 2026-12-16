@@ -39,6 +39,17 @@ impl DesktopLayout {
         }
     }
 
+    /// A desktop of `width` × `height` pixels at 100 %, whatever the window's size.
+    pub fn fixed(width: u32, height: u32) -> Self {
+        let (width, height) = remote_size(width, height);
+        Self {
+            width,
+            height,
+            scale_factor: 100,
+            physical_size: physical_size_mm(width, height, 100),
+        }
+    }
+
     pub fn device_scale_factor(&self) -> u32 {
         device_scale_factor(self.scale_factor)
     }
@@ -164,6 +175,17 @@ mod tests {
             (layout.width, layout.height, layout.scale_factor),
             (3840, 2160, 200)
         );
+        assert_eq!(layout.physical_size, (508, 286));
+    }
+
+    #[test]
+    fn fixed_layout_runs_at_100_percent() {
+        let layout = DesktopLayout::fixed(1921, 1080);
+        assert_eq!(
+            (layout.width, layout.height, layout.scale_factor),
+            (1920, 1080, 100)
+        );
+        assert_eq!(layout.device_scale_factor(), 100);
         assert_eq!(layout.physical_size, (508, 286));
     }
 

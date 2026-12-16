@@ -57,13 +57,16 @@ Choose **New connection** and enter the server (`pc.example.com` or `pc:3389`), 
 | Keyboard       | The remote computer's keyboard layout; the agent needs it for shortcuts such as `ctrl+z`                       |
 | Password       | Kept in the system keychain when **Remember password** is on, otherwise asked for on every connect             |
 | Share a folder | A local folder that the remote computer sees as `\\tsclient\rdpilot`; the toolbar's **Shared folder** opens it |
+| Desktop size   | **Window** (default) follows the window; **Fixed** keeps one size at 100 %, so agent screenshots are unscaled  |
 
 On the first connect, RDPilot shows the server certificate's fingerprint. Choose **Always trust** or **Trust once**. If a
 trusted server later shows a different certificate, RDPilot warns that it changed and shows both fingerprints.
 
 The toolbar opens when the pointer touches the small handle at the top centre: **Full screen** (Ctrl+Alt+Enter),
 **Ctrl+Alt+Del**, **Win**, **Shared folder**, **Stop agent**, **Connect agent…** and **Disconnect**; hover a button for
-its name. Resizing the window changes the remote resolution, so the picture never gets scaled.
+its name. With **Window**, resizing the window changes the remote resolution, so the picture never gets scaled. With
+**Fixed**, the remote desktop keeps its size and is shown as large as your display scaling: with black bars in a larger
+window, shrunk in a smaller one.
 
 ## Let an agent control it
 
@@ -79,6 +82,9 @@ the start screen or in the toolbar shows its path and an `mcpServers` JSON entry
 Then open a connection in RDPilot and give the agent a task. While the agent acts, a blue frame appears and your mouse and
 keyboard pause. **Stop agent** ends the current action at once and refuses further ones; **Agent paused** shows at the
 bottom until you choose **Allow**. With several RDPilot windows open, the agent picks one by its connection name.
+
+Screenshots larger than `--max-screenshot` are scaled down, and the agent's clicks are scaled back up. Set the
+connection's **Desktop size** to **Fixed** at that size (1920x1080 by default), so they match pixel for pixel.
 
 | `rdpilot-mcp` option   | Default     | Meaning                                                                  |
 | ---------------------- | ----------- | ------------------------------------------------------------------------ |

@@ -14,12 +14,14 @@ use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use crate::agent::Agent;
 use crate::clipboard::NativeClipboard;
 use crate::control::{self, endpoint::Endpoint};
-use crate::display::{DesktopLayout, ResizeDebouncer, snap_to_pixel};
+use crate::display::{DesktopLayout, MAX_SIDE, MIN_SIDE, ResizeDebouncer, snap_to_pixel};
 use crate::drive;
 use crate::input::{self, HeldKeys, MouseButton, WheelAccumulator};
 use crate::keymap::{Combination, Layout as KeyboardLayout};
+use crate::mcp::parse_size;
 use crate::profile::{Profile, Security, Store, format_fingerprint};
 use crate::render::DesktopTexture;
+use crate::screenshot::ScreenshotLimits;
 use crate::session::{ClipboardMode, Pointer, Session, SessionConfig, Status};
 use crate::theme;
 use crate::ui::{self, Button, Icon, Kind, RowAction, Severity};
@@ -75,6 +77,8 @@ pub struct App {
 struct Editor {
     profile: Profile,
     server: String,
+    /// The fixed desktop size as typed, `WxH`.
+    size: String,
     password: String,
     is_new: bool,
     has_saved_password: bool,
@@ -277,8 +281,7 @@ impl App {
             self.close(active);
         }
         let ppp = ctx.pixels_per_point();
-        let size = ctx.content_rect().size() * ppp;
-        let layout = DesktopLayout::for_window(size.x.round() as u32, size.y.round() as u32, ppp);
+        let layout = wanted_layout(&profile, ctx.content_rect().size() * ppp, ppp);
         let repaint_ctx = ctx.clone();
         let shared_folder = if profile.share_folder {
             match drive::folder_for(&profile) {
@@ -734,6 +737,46 @@ impl App {
                     format!("Share a folder with the remote computer ({})", drive::REMOTE_PATH),
                 );
                 ui.end_row();
+                let desktop_size =
+                    ui.label(RichText::new("Desktop size").color(theme::TEXT_SECONDARY));
+                ui.allocate_ui(vec2(290.0, 28.0), |ui| {
+                    ui::segmented_toggle(
+                        ui,
+                        &mut editor.profile.fixed_size,
+                        &[
+                            (
+                                false,
+                                "Window",
+                                "The remote desktop follows the window size and your display scaling",
+                            ),
+                            (
+                                true,
+                                "Fixed",
+                                "The remote desktop keeps one size at 100 %, so agent screenshots need no scaling",
+                            ),
+                        ],
+                    );
+                });
+                ui.end_row();
+                if editor.profile.fixed_size {
+                    ui.label("");
+                    let edit = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut editor.size)
+                                .hint_text("1920x1080")
+                                .desired_width(290.0),
+                        )
+                        .labelled_by(desktop_size.id);
+                    enter |= edit.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+                    ui.end_row();
+                    if let Some((text, color)) = fixed_size_hint(&editor.size) {
+                        ui.label("");
+                        ui.add(
+                            egui::Label::new(RichText::new(text).size(11.5).color(color)).wrap(),
+                        );
+                        ui.end_row();
+                    }
+                }
             });
 
             if let Some(error) = &editor.error {
@@ -755,7 +798,7 @@ impl App {
             }
             None => return,
         }
-        match editor.apply_server() {
+        match editor.apply_server().and_then(|()| editor.apply_size()) {
             Ok(()) => {
                 let editor = self.editor.take().expect("editor is open");
                 self.store_editor(editor);
@@ -973,12 +1016,8 @@ impl App {
             .frame(Frame::new().fill(theme::CANVAS))
             .show(ui, |ui| {
                 let area = ui.max_rect();
-                let physical = area.size() * ppp;
-                let wanted = DesktopLayout::for_window(
-                    physical.x.round() as u32,
-                    physical.y.round() as u32,
-                    ppp,
-                );
+                let fixed = active.session.profile.fixed_size;
+                let wanted = wanted_layout(&active.session.profile, area.size() * ppp, ppp);
                 if status.is_connected() {
                     if let Some(layout) = active.debouncer.update(wanted, Instant::now()) {
                         active.session.resize(layout);
@@ -994,19 +1033,12 @@ impl App {
                 };
                 active.surface = None;
                 if desktop_width > 0 && desktop_height > 0 {
-                    // Shown 1:1 when it fits, which is the normal case because the remote desktop
-                    // follows the window; scaled only while a new size is on its way.
-                    let natural = vec2(desktop_width as f32, desktop_height as f32) / ppp;
-                    let fits = natural.x <= area.width() + 0.5 && natural.y <= area.height() + 0.5;
-                    let size = if fits {
-                        natural
-                    } else {
-                        natural * (area.width() / natural.x).min(area.height() / natural.y)
-                    };
+                    let desktop = vec2(desktop_width as f32, desktop_height as f32);
+                    let (size, fits) = picture_size(desktop, area.size(), ppp, fixed);
                     let min = area.center() - size / 2.0;
                     let min = pos2(snap_to_pixel(min.x, ppp), snap_to_pixel(min.y, ppp));
                     let rect = Rect::from_min_size(min, size);
-                    let filter = if fits {
+                    let filter = if is_whole(size.x * ppp / desktop.x) {
                         wgpu::FilterMode::Nearest
                     } else {
                         wgpu::FilterMode::Linear
@@ -1086,9 +1118,11 @@ impl Editor {
         };
         let has_saved_password =
             !is_new && profile.remember_password && profile.load_password().is_some();
+        let [width, height] = profile.desktop_size;
         Self {
             profile,
             server,
+            size: format!("{width}x{height}"),
             password: String::new(),
             is_new,
             has_saved_password,
@@ -1118,6 +1152,90 @@ impl Editor {
         }
         Ok(())
     }
+
+    /// Checks the fixed desktop size, if it is on, and stores it in the profile.
+    fn apply_size(&mut self) -> Result<(), String> {
+        if !self.profile.fixed_size {
+            return Ok(());
+        }
+        let (width, height) = parse_fixed_size(&self.size)?;
+        self.profile.desktop_size = [width, height];
+        Ok(())
+    }
+}
+
+/// A typed `WxH` desktop size within what Display Control accepts, its width made even.
+fn parse_fixed_size(text: &str) -> Result<(u16, u16), String> {
+    let (width, height) = parse_size(text.trim())?;
+    let range = MIN_SIDE..=MAX_SIDE;
+    if !range.contains(&width) || !range.contains(&height) {
+        return Err(format!(
+            "The desktop size must be between {MIN_SIDE} and {MAX_SIDE} pixels on each side."
+        ));
+    }
+    let side = |value: u32| u16::try_from(value).unwrap_or(u16::MAX);
+    Ok((side(width & !1), side(height)))
+}
+
+/// What a fixed desktop size means for the agent's screenshots: a note when they show it as it
+/// is, a warning when they scale it down. Nothing while the size does not parse.
+fn fixed_size_hint(text: &str) -> Option<(String, Color32)> {
+    let (width, height) = parse_fixed_size(text).ok()?;
+    let (width, height) = (u32::from(width), u32::from(height));
+    let limits = ScreenshotLimits::default();
+    let default = format!("{}x{}", limits.max_long, limits.max_short);
+    let (shown_width, shown_height) = limits.fit(width, height);
+    Some(if (shown_width, shown_height) == (width, height) {
+        (
+            format!(
+                "Windows runs at 100 %. Agent screenshots show every pixel as it is \
+                 (rdpilot-mcp's default limit is {default})."
+            ),
+            theme::MUTED,
+        )
+    } else {
+        (
+            format!(
+                "Larger than rdpilot-mcp's screenshots ({default} by default): the agent sees \
+                 it scaled down to {shown_width}x{shown_height}."
+            ),
+            theme::WARNING,
+        )
+    })
+}
+
+/// The remote desktop layout for a connection in a window of `physical` device pixels.
+fn wanted_layout(profile: &Profile, physical: Vec2, ppp: f32) -> DesktopLayout {
+    if profile.fixed_size {
+        let [width, height] = profile.desktop_size;
+        DesktopLayout::fixed(u32::from(width), u32::from(height))
+    } else {
+        DesktopLayout::for_window(physical.x.round() as u32, physical.y.round() as u32, ppp)
+    }
+}
+
+/// The size in points to draw a desktop of `desktop` pixels at in `area`, and whether it fits
+/// without shrinking. A desktop that follows the window is shown 1:1 in device pixels, which is
+/// the normal case; it is shrunk only while a new size is on its way. A fixed desktop shows one
+/// remote pixel per point, as large as the display scaling, and shrinks when the window is
+/// smaller.
+fn picture_size(desktop: Vec2, area: Vec2, ppp: f32, fixed: bool) -> (Vec2, bool) {
+    let natural = if fixed { desktop } else { desktop / ppp };
+    let fits = natural.x <= area.x + 0.5 && natural.y <= area.y + 0.5;
+    if fits {
+        (natural, true)
+    } else {
+        (
+            natural * (area.x / natural.x).min(area.y / natural.y),
+            false,
+        )
+    }
+}
+
+/// Whether device pixels per remote pixel is a whole number, so the picture stays sharp
+/// without filtering.
+fn is_whole(factor: f32) -> bool {
+    factor >= 1.0 - 1e-3 && (factor - factor.round()).abs() < 1e-3
 }
 
 fn just_copied(copied: Option<(u8, f64)>, ctx: &egui::Context, id: u8) -> bool {
@@ -1868,6 +1986,67 @@ mod tests {
             repeat: false,
             modifiers,
         }
+    }
+
+    #[test]
+    fn a_desktop_that_follows_the_window_is_shown_pixel_for_pixel() {
+        let desktop = vec2(3840.0, 2160.0);
+        let (size, fits) = picture_size(desktop, vec2(1920.0, 1080.0), 2.0, false);
+        assert_eq!((size, fits), (vec2(1920.0, 1080.0), true));
+        assert!(is_whole(size.x * 2.0 / desktop.x));
+        // While a smaller window's size is on its way, the old desktop is shrunk.
+        let (size, fits) = picture_size(desktop, vec2(960.0, 540.0), 2.0, false);
+        assert_eq!((size, fits), (vec2(960.0, 540.0), false));
+        assert!(!is_whole(size.x * 2.0 / desktop.x));
+    }
+
+    #[test]
+    fn a_fixed_desktop_is_shown_at_the_display_scaling() {
+        let desktop = vec2(1920.0, 1080.0);
+        let large = vec2(3840.0, 2160.0);
+        for ppp in [1.0, 2.0] {
+            let (size, fits) = picture_size(desktop, large / ppp, ppp, true);
+            assert_eq!((size, fits), (desktop, true));
+            assert!(is_whole(size.x * ppp / desktop.x), "sharp at {ppp}");
+        }
+        // At 175 % it has the size of local apps and is filtered.
+        let (size, fits) = picture_size(desktop, large / 1.75, 1.75, true);
+        assert_eq!((size, fits), (desktop, true));
+        assert!(!is_whole(size.x * 1.75 / desktop.x));
+        // A smaller window shrinks it.
+        let (size, fits) = picture_size(desktop, vec2(960.0, 1000.0), 1.0, true);
+        assert_eq!((size, fits), (vec2(960.0, 540.0), false));
+    }
+
+    #[test]
+    fn fixed_sizes_are_checked() {
+        assert_eq!(parse_fixed_size("1921x1080"), Ok((1920, 1080)));
+        assert_eq!(parse_fixed_size(" 1280×800 "), Ok((1280, 800)));
+        assert!(parse_fixed_size("150x900").is_err());
+        assert!(parse_fixed_size("9000x900").is_err());
+        assert!(parse_fixed_size("abc").is_err());
+
+        let mut editor = Editor::new(Profile::default(), true);
+        assert_eq!(editor.size, "1920x1080");
+        editor.size = "abc".into();
+        assert_eq!(editor.apply_size(), Ok(()), "ignored while off");
+        assert_eq!(editor.profile.desktop_size, [1920, 1080]);
+        editor.profile.fixed_size = true;
+        assert!(editor.apply_size().is_err());
+        editor.size = "1601x900".into();
+        assert_eq!(editor.apply_size(), Ok(()));
+        assert_eq!(editor.profile.desktop_size, [1600, 900]);
+    }
+
+    #[test]
+    fn fixed_size_hint_warns_when_screenshots_scale() {
+        let (text, color) = fixed_size_hint("1920x1080").unwrap();
+        assert_eq!(color, theme::MUTED);
+        assert!(text.contains("every pixel"), "{text}");
+        let (text, color) = fixed_size_hint("2560x1440").unwrap();
+        assert_eq!(color, theme::WARNING);
+        assert!(text.contains("scaled down to 1920x1080"), "{text}");
+        assert_eq!(fixed_size_hint("2560"), None);
     }
 
     #[test]
