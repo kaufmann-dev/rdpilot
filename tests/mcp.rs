@@ -4,7 +4,7 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use common::{Input, Server, ServerClipboardStateExt as _, bitmap, connect_with, start_server};
@@ -253,7 +253,17 @@ async fn agent_sees_and_controls_the_remote_desktop() {
         })
         .await;
 
-    fixture.ok_text("type", json!({ "text": "hé" })).await;
+    // Text arrives exactly and in order, one keystroke at a time rather than in a burst.
+    let text = "The quick brown fox jumps, 0123456789: é😀";
+    let started = Instant::now();
+    fixture.ok_text("type", json!({ "text": text })).await;
+    let keystrokes = text.chars().count() as u32;
+    assert!(
+        started.elapsed() >= Duration::from_millis(20) * keystrokes,
+        "typed in {:?}",
+        started.elapsed()
+    );
+    let expected: Vec<u16> = text.encode_utf16().collect();
     fixture
         .wait_for_input(|seen| {
             let typed: Vec<u16> = seen
@@ -263,7 +273,7 @@ async fn agent_sees_and_controls_the_remote_desktop() {
                     _ => None,
                 })
                 .collect();
-            typed.ends_with(&['h' as u16, 'é' as u16])
+            typed.ends_with(&expected)
         })
         .await;
 
@@ -358,6 +368,21 @@ async fn clipboard_tools_reach_the_remote_clipboard() {
     assert_eq!(
         fixture.ok_text("clipboard_read", json!({})).await,
         "remote text"
+    );
+
+    // A copy that the agent's last action made counts, although it arrives a moment later.
+    fixture
+        .ok_text("clipboard_write", json!({ "text": "agent text" }))
+        .await;
+    fixture.ok_text("key", json!({ "text": "ctrl+c" })).await;
+    let clipboard = Arc::clone(&fixture.server.clipboard);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        clipboard.offer("copied text");
+    });
+    assert_eq!(
+        fixture.ok_text("clipboard_read", json!({})).await,
+        "copied text"
     );
 }
 
@@ -486,7 +511,7 @@ async fn powershell_runs_through_the_run_dialog_and_the_clipboard() {
     };
     assert!(script.contains("Get-Date"));
     let id = script
-        .split("RDPILOT:")
+        .split("RUN:")
         .nth(1)
         .unwrap()
         .split(':')
@@ -495,8 +520,8 @@ async fn powershell_runs_through_the_run_dialog_and_the_clipboard() {
         .to_owned();
     // The typed command runs the clipboard only while it holds this script.
     assert_eq!(typed, rdpilot::powershell::bootstrap(&id));
-    assert!(script.starts_with(&format!("#rdpilot:{id}\r\n")));
-    server_clipboard.offer(&format!("RDPILOT:{id}:ok\r\nMonday, 14 December 2026\r\n"));
+    assert!(script.starts_with(&format!("#run:{id}\r\n")));
+    server_clipboard.offer(&format!("RUN:{id}:ok\r\nMonday, 14 December 2026\r\n"));
 
     let result = tokio::time::timeout(Duration::from_secs(20), call)
         .await

@@ -3,9 +3,9 @@
 //! comes back on the clipboard, marked so it can be told apart from anything else copied.
 
 /// First line of every script; the bootstrap runs the clipboard only when it starts with it.
-const SCRIPT_MARKER: &str = "#rdpilot:";
+const SCRIPT_MARKER: &str = "#run:";
 /// Start of the result that the script puts on the clipboard.
-const MARKER: &str = "RDPILOT:";
+const MARKER: &str = "RUN:";
 
 /// Typed into the Run dialog (which takes at most 259 characters). It runs the clipboard only
 /// if it still holds run `id`'s script, not whatever was copied in the meantime.
@@ -37,20 +37,20 @@ pub fn wrap(script: &str, id: &str) -> String {
         .map_or(script.clone(), |rest| format!(" '@{rest}"));
     let wrapper = format!(
         "{SCRIPT_MARKER}{id}\n\
-         $rdpilotFailed = @{{ value = $false }}\n\
-         $rdpilotOutput = & {{\n\
+         $runFailed = @{{ value = $false }}\n\
+         $runOutput = & {{\n\
          \x20   try {{\n\
-         \x20       $rdpilotBlock = [scriptblock]::Create(@'\n\
+         \x20       $runBlock = [scriptblock]::Create(@'\n\
          {script}\n\
          '@)\n\
-         \x20       & $rdpilotBlock\n\
+         \x20       & $runBlock\n\
          \x20   }} catch {{\n\
          \x20       $_\n\
-         \x20       $rdpilotFailed.value = $true\n\
+         \x20       $runFailed.value = $true\n\
          \x20   }}\n\
          }} *>&1 | Out-String -Width 4096\n\
-         $rdpilotStatus = if ($rdpilotFailed.value) {{ 'error' }} elseif ($LASTEXITCODE) {{ \"exit $LASTEXITCODE\" }} else {{ 'ok' }}\n\
-         Set-Clipboard -Value (\"{MARKER}{id}:\" + $rdpilotStatus + \"`n\" + $rdpilotOutput)\n"
+         $runStatus = if ($runFailed.value) {{ 'error' }} elseif ($LASTEXITCODE) {{ \"exit $LASTEXITCODE\" }} else {{ 'ok' }}\n\
+         Set-Clipboard -Value (\"{MARKER}{id}:\" + $runStatus + \"`n\" + $runOutput)\n"
     );
     wrapper.replace('\n', "\r\n")
 }
@@ -99,15 +99,23 @@ mod tests {
         let id = new_id();
         let bootstrap = bootstrap(&id);
         assert!(bootstrap.len() < 259, "{} characters", bootstrap.len());
-        assert!(bootstrap.contains(&format!("-like '#rdpilot:{id}*'")));
-        assert!(wrap("Get-Date", &id).starts_with(&format!("#rdpilot:{id}\r\n")));
+        assert!(bootstrap.contains(&format!("-like '#run:{id}*'")));
+        assert!(wrap("Get-Date", &id).starts_with(&format!("#run:{id}\r\n")));
+    }
+
+    #[test]
+    fn nothing_sent_to_the_remote_names_the_app() {
+        let id = new_id();
+        for text in [bootstrap(&id), wrap("Get-Date", &id)] {
+            assert!(!text.to_lowercase().contains("rdpilot"), "{text}");
+        }
     }
 
     #[test]
     fn wrapper_keeps_the_script_literal() {
         let wrapped = wrap("Get-Date\n$x = \"a $b\"\n'@\nexit 3", "abc");
         assert!(wrapped.contains("Get-Date\r\n$x = \"a $b\"\r\n '@\r\nexit 3\r\n'@)"));
-        assert!(wrapped.contains("RDPILOT:abc:"));
+        assert!(wrapped.contains("RUN:abc:"));
         assert!(wrapped.ends_with("\r\n"));
         assert!(!wrapped.replace("\r\n", "").contains('\n'));
         assert!(wrap("'@ start", "x").contains(" '@ start"));
@@ -116,25 +124,25 @@ mod tests {
     #[test]
     fn results_are_recognized_by_id() {
         assert_eq!(
-            parse("RDPILOT:abc:ok\r\nhello\r\nworld\r\n\r\n", "abc"),
+            parse("RUN:abc:ok\r\nhello\r\nworld\r\n\r\n", "abc"),
             Some((Outcome::Ok, "hello\nworld".to_owned()))
         );
         assert_eq!(
-            parse("RDPILOT:abc:exit 2\nnope", "abc"),
+            parse("RUN:abc:exit 2\nnope", "abc"),
             Some((Outcome::Exit(2), "nope".into()))
         );
         assert_eq!(
-            parse("RDPILOT:abc:error\nboom", "abc").unwrap().0,
+            parse("RUN:abc:error\nboom", "abc").unwrap().0,
             Outcome::Error
         );
-        assert_eq!(parse("RDPILOT:other:ok\nx", "abc"), None);
+        assert_eq!(parse("RUN:other:ok\nx", "abc"), None);
         assert_eq!(parse("something the user copied", "abc"), None);
     }
 
     #[test]
     fn long_output_is_cut() {
         let long = "x".repeat(MAX_OUTPUT + 10);
-        let (_, output) = parse(&format!("RDPILOT:a:ok\n{long}"), "a").unwrap();
+        let (_, output) = parse(&format!("RUN:a:ok\n{long}"), "a").unwrap();
         assert!(output.ends_with("write long output to a file instead."));
     }
 }

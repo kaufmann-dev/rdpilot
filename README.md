@@ -108,7 +108,7 @@ Screenshots wait until the remote screen has stopped changing after the last act
 
 `run_powershell` opens the Run dialog (Win+R) and passes the script through the clipboard; PowerShell runs it only if the
 clipboard still holds that script. It overwrites the remote clipboard, and with it your local one, and it fails if the
-server blocks clipboard redirection or the Run dialog.
+server blocks clipboard redirection or the Run dialog, or if security software stops it.
 
 ## Development
 

@@ -5,8 +5,9 @@
 //! owns the clipboard or waits for remote text, and its outgoing messages are watched to learn
 //! when the local clipboard takes over again.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ironrdp_client::rdp::RdpInputSender;
 use ironrdp_cliprdr::backend::{
@@ -21,8 +22,16 @@ use thiserror::Error;
 use tokio::sync::{oneshot, watch};
 use tracing::debug;
 
-/// How long the remote has to answer a request for its clipboard text.
+/// How long the remote has to answer a request for its clipboard text, or to accept new text.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pauses before offering text again that the remote turned down. Windows turns it down while
+/// another program holds the clipboard open, which rarely lasts long.
+const OFFER_RETRIES: [Duration; 4] = [
+    Duration::from_millis(100),
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+];
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ClipboardError {
@@ -36,6 +45,12 @@ pub enum ClipboardError {
     Timeout,
     #[error("the remote computer refused to hand over its clipboard")]
     Refused,
+    #[error(
+        "the remote computer did not take the text onto its clipboard (another program may hold the clipboard); try again"
+    )]
+    Rejected,
+    #[error("the remote computer did not confirm in time that it took the text onto its clipboard")]
+    Unconfirmed,
     #[error("the session is closed")]
     Closed,
 }
@@ -63,6 +78,17 @@ struct State {
     native_waiting: bool,
     /// The agent asked for remote text.
     agent_waiting: Option<oneshot::Sender<Result<String, ClipboardError>>>,
+    /// Format lists sent and not answered yet, oldest first; the remote answers them in order.
+    offers: VecDeque<Offer>,
+    /// When something was last copied on the remote computer.
+    remote_changed: Option<Instant>,
+}
+
+/// Who sent a format list, so its answer reaches the sender.
+enum Offer {
+    /// The agent, waiting for the answer if it holds the sender.
+    Agent(Option<oneshot::Sender<bool>>),
+    Native,
 }
 
 /// The part shared between the channel, the native backend and the agent.
@@ -103,18 +129,57 @@ impl ClipboardHub {
         self.remote_changes.subscribe()
     }
 
-    /// Puts `text` on the remote clipboard.
-    pub fn write(&self, text: String) -> Result<(), ClipboardError> {
+    /// Whether something was copied on the remote computer after `at`.
+    pub fn remote_changed_since(&self, at: Instant) -> bool {
+        self.lock()
+            .remote_changed
+            .is_some_and(|changed| changed > at)
+    }
+
+    /// Puts `text` on the remote clipboard once the remote accepts it.
+    pub async fn write(&self, text: String) -> Result<(), ClipboardError> {
+        let mut retries = OFFER_RETRIES.iter();
+        let previous = self.lock().agent_text.clone();
+        loop {
+            let answer = self.offer(&text)?;
+            match tokio::time::timeout(READ_TIMEOUT, answer).await {
+                Ok(Ok(true)) => return Ok(()),
+                // Turned down, or the channel started over before the answer: offer again.
+                Ok(Ok(false) | Err(_)) => {}
+                // The remote may still accept it, so the text stays on offer.
+                Err(_) => return Err(ClipboardError::Unconfirmed),
+            }
+            match retries.next() {
+                Some(pause) => tokio::time::sleep(*pause).await,
+                None => {
+                    // The remote kept what it had, which is what the agent offered before.
+                    let mut state = self.lock();
+                    if state.agent_text.as_ref() == Some(&text) {
+                        state.agent_text = previous;
+                    }
+                    return Err(ClipboardError::Rejected);
+                }
+            }
+        }
+    }
+
+    /// Offers `text` to the remote; the receiver gets whether the remote accepted it.
+    fn offer(&self, text: &str) -> Result<oneshot::Receiver<bool>, ClipboardError> {
         let mut state = self.lock();
         if !state.ready {
             return Err(ClipboardError::NotReady);
         }
-        state.agent_text = Some(text);
-        drop(state);
-        let formats = vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
-        if self.sink.send(ClipboardMessage::SendInitiateCopy(formats)) {
-            Ok(())
+        state.agent_text = Some(text.to_owned());
+        let (sender, receiver) = oneshot::channel();
+        state.offers.push_back(Offer::Agent(Some(sender)));
+        // Sent under the lock, so the queue has the order of the lists on the wire.
+        if self
+            .sink
+            .send(ClipboardMessage::SendInitiateCopy(text_formats()))
+        {
+            Ok(receiver)
         } else {
+            state.offers.pop_back();
             Err(ClipboardError::Closed)
         }
     }
@@ -187,6 +252,11 @@ impl ClipboardHub {
     }
 }
 
+/// The formats of the agent's text.
+fn text_formats() -> Vec<ClipboardFormat> {
+    vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]
+}
+
 /// Clears the agent's outstanding request when dropped.
 struct AgentWaiting<'a>(&'a ClipboardHub);
 
@@ -204,15 +274,17 @@ pub struct NativeProxy {
 
 impl ClipboardMessageProxy for NativeProxy {
     fn send_clipboard_message(&self, message: ClipboardMessage) {
-        {
-            let mut state = self.hub.lock();
-            match &message {
-                // The local clipboard changed: it owns the clipboard again.
-                ClipboardMessage::SendInitiateCopy(_) => state.agent_text = None,
-                ClipboardMessage::SendInitiatePaste(_) => state.native_waiting = true,
-                _ => {}
+        let mut state = self.hub.lock();
+        match &message {
+            // The local clipboard changed: it owns the clipboard again.
+            ClipboardMessage::SendInitiateCopy(_) => {
+                state.agent_text = None;
+                state.offers.push_back(Offer::Native);
             }
+            ClipboardMessage::SendInitiatePaste(_) => state.native_waiting = true,
+            _ => {}
         }
+        // Sent under the lock, so the offer queue has the order of the lists on the wire.
         if !self.hub.sink.send(message) {
             debug!("clipboard message dropped: the session is closed");
         }
@@ -276,22 +348,37 @@ impl CliprdrBackend for MuxBackend {
         // The channel only becomes ready after a format list, so one is always sent: the
         // agent's text, the system clipboard's formats, or an empty list without a system
         // clipboard.
-        if self.hub.lock().agent_text.is_some() {
-            let formats = vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
-            self.hub
-                .sink
-                .send(ClipboardMessage::SendInitiateCopy(formats));
+        let mut state = self.hub.lock();
+        // The channel starts over and is ready once the remote answers this list; lists sent
+        // before are never answered.
+        state.ready = false;
+        state.offers.clear();
+        let formats = if state.agent_text.is_some() {
+            text_formats()
         } else if self.stub {
-            self.hub
-                .sink
-                .send(ClipboardMessage::SendInitiateCopy(Vec::new()));
+            Vec::new()
         } else {
+            drop(state);
             self.native.on_request_format_list();
-        }
+            return;
+        };
+        state.offers.push_back(Offer::Agent(None));
+        self.hub
+            .sink
+            .send(ClipboardMessage::SendInitiateCopy(formats));
     }
 
     fn on_format_list_response(&mut self, ok: bool) {
-        self.native.on_format_list_response(ok);
+        let offer = self.hub.lock().offers.pop_front();
+        match offer {
+            Some(Offer::Agent(waiting)) => {
+                if let Some(sender) = waiting {
+                    let _ = sender.send(ok);
+                }
+            }
+            // Answers to lists the agent did not send belong to the native backend.
+            Some(Offer::Native) | None => self.native.on_format_list_response(ok),
+        }
     }
 
     fn on_process_negotiated_capabilities(
@@ -307,6 +394,7 @@ impl CliprdrBackend for MuxBackend {
             state.remote_formats = available_formats.iter().map(|format| format.id).collect();
             // Something was copied on the remote computer, which now owns the clipboard.
             state.agent_text = None;
+            state.remote_changed = Some(Instant::now());
         }
         self.hub.remote_changes.send_modify(|changes| *changes += 1);
         self.native.on_remote_copy(available_formats);
@@ -501,21 +589,86 @@ mod tests {
         std::mem::take(&mut recorder.0.lock().unwrap())
     }
 
-    #[test]
-    fn agent_text_is_offered_and_served() {
+    /// Writes `text` and answers each offer of it in turn as the remote would.
+    async fn write(
+        hub: &Arc<ClipboardHub>,
+        backend: &mut MuxBackend,
+        recorder: &Recorder,
+        text: &str,
+        answers: &[bool],
+    ) -> Result<(), ClipboardError> {
+        let writer = {
+            let hub = Arc::clone(hub);
+            let text = text.to_owned();
+            tokio::spawn(async move { hub.write(text).await })
+        };
+        for &accepted in answers {
+            while !sent(recorder).contains(&"copy [13]".to_owned()) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            backend.on_format_list_response(accepted);
+        }
+        writer.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn agent_text_is_offered_and_served() {
         let (hub, mut backend, recorder) = setup();
-        hub.write("hello".into()).unwrap();
-        assert_eq!(sent(&recorder), vec!["copy [13]"]);
+        let written = write(&hub, &mut backend, &recorder, "hello", &[true]).await;
+        assert_eq!(written, Ok(()));
         backend.on_format_data_request(FormatDataRequest {
             format: ClipboardFormatId::CF_UNICODETEXT,
         });
         assert_eq!(sent(&recorder), vec!["data hello"]);
     }
 
-    #[test]
-    fn local_copy_takes_the_clipboard_back() {
-        let (hub, _backend, recorder) = setup();
-        hub.write("agent".into()).unwrap();
+    #[tokio::test]
+    async fn turned_down_text_is_offered_again() {
+        let (hub, mut backend, recorder) = setup();
+        let written = write(&hub, &mut backend, &recorder, "hello", &[false, true]).await;
+        assert_eq!(written, Ok(()));
+        assert_eq!(hub.lock().agent_text.as_deref(), Some("hello"));
+    }
+
+    #[tokio::test]
+    async fn text_the_remote_never_takes_is_reported_and_withdrawn() {
+        let (hub, mut backend, recorder) = setup();
+        write(&hub, &mut backend, &recorder, "before", &[true])
+            .await
+            .unwrap();
+        let written = write(&hub, &mut backend, &recorder, "after", &[false; 5]).await;
+        assert_eq!(written, Err(ClipboardError::Rejected));
+        // The remote still holds the text offered before.
+        assert_eq!(hub.read().await.as_deref(), Ok("before"));
+    }
+
+    #[tokio::test]
+    async fn answers_reach_whoever_sent_the_list() {
+        let (hub, mut backend, recorder) = setup();
+        hub.native_proxy()
+            .send_clipboard_message(ClipboardMessage::SendInitiateCopy(Vec::new()));
+        let writer = {
+            let hub = Arc::clone(&hub);
+            tokio::spawn(async move { hub.write("agent".into()).await })
+        };
+        while !sent(&recorder).contains(&"copy [13]".to_owned()) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The first answer is the native backend's, so the agent keeps waiting.
+        backend.on_format_list_response(false);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!writer.is_finished());
+        backend.on_format_list_response(true);
+        assert_eq!(writer.await.unwrap(), Ok(()));
+        assert!(sent(&recorder).is_empty(), "offered only once");
+    }
+
+    #[tokio::test]
+    async fn local_copy_takes_the_clipboard_back() {
+        let (hub, mut backend, recorder) = setup();
+        write(&hub, &mut backend, &recorder, "agent", &[true])
+            .await
+            .unwrap();
         hub.native_proxy()
             .send_clipboard_message(ClipboardMessage::SendInitiateCopy(Vec::new()));
         sent(&recorder);
@@ -526,7 +679,10 @@ mod tests {
     async fn agent_reads_remote_text() {
         let (hub, mut backend, recorder) = setup();
         assert_eq!(hub.read().await, Err(ClipboardError::NoText));
+        let before = Instant::now();
+        assert!(!hub.remote_changed_since(before));
         backend.on_remote_copy(&[ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]);
+        assert!(hub.remote_changed_since(before));
         let reader = {
             let hub = Arc::clone(&hub);
             tokio::spawn(async move { hub.read().await })
@@ -568,15 +724,21 @@ mod tests {
 
     #[test]
     fn without_a_system_clipboard_an_empty_list_opens_the_channel() {
-        let (_hub, mut backend, recorder) = setup();
+        let (hub, mut backend, recorder) = setup();
         backend.on_request_format_list();
         assert_eq!(sent(&recorder), vec!["copy []"]);
+        assert!(!hub.is_ready());
+        // The remote's answer opens the channel; cliprdr reports it before the answer.
+        backend.on_ready();
+        backend.on_format_list_response(true);
+        assert!(hub.is_ready());
+        assert!(hub.lock().offers.is_empty());
     }
 
-    #[test]
-    fn not_ready_until_the_channel_opens() {
+    #[tokio::test]
+    async fn not_ready_until_the_channel_opens() {
         let recorder = Recorder::default();
         let hub = ClipboardHub::new(recorder);
-        assert_eq!(hub.write("x".into()), Err(ClipboardError::NotReady));
+        assert_eq!(hub.write("x".into()).await, Err(ClipboardError::NotReady));
     }
 }

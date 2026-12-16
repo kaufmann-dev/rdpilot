@@ -619,43 +619,38 @@ impl Combination {
     }
 }
 
-/// Events typing `text` with Unicode keyboard events, which work with any remote layout.
-/// Line breaks and tabs are sent as the Enter and Tab keys.
-pub fn type_events(text: &str) -> Vec<FastPathInputEvent> {
-    let mut events = Vec::new();
+/// The keystrokes typing `text`, one per character, with Unicode keyboard events, which work
+/// with any remote layout. Line breaks and tabs are the Enter and Tab keys.
+pub fn keystrokes(text: &str) -> Vec<Vec<FastPathInputEvent>> {
+    let tap = |key: Scancode| {
+        let mut events = key.events(true);
+        events.extend(key.events(false));
+        events
+    };
+    let mut keystrokes = Vec::new();
     let mut previous_cr = false;
     for ch in text.chars() {
-        match ch {
-            '\r' => {
-                events.extend(sc::ENTER.events(true));
-                events.extend(sc::ENTER.events(false));
-            }
-            '\n' if previous_cr => {}
-            '\n' => {
-                events.extend(sc::ENTER.events(true));
-                events.extend(sc::ENTER.events(false));
-            }
-            '\t' => {
-                events.extend(sc::TAB.events(true));
-                events.extend(sc::TAB.events(false));
-            }
-            _ => {
-                let mut units = [0u16; 2];
-                for unit in ch.encode_utf16(&mut units).iter() {
-                    events.push(FastPathInputEvent::UnicodeKeyboardEvent(
-                        KeyboardFlags::empty(),
-                        *unit,
-                    ));
-                    events.push(FastPathInputEvent::UnicodeKeyboardEvent(
-                        KeyboardFlags::RELEASE,
-                        *unit,
-                    ));
-                }
-            }
-        }
+        let keystroke = match ch {
+            '\n' if previous_cr => None,
+            '\r' | '\n' => Some(tap(sc::ENTER)),
+            '\t' => Some(tap(sc::TAB)),
+            // Both halves of a surrogate pair belong to one keystroke.
+            _ => Some(
+                ch.encode_utf16(&mut [0; 2])
+                    .iter()
+                    .flat_map(|unit| {
+                        [
+                            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), *unit),
+                            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, *unit),
+                        ]
+                    })
+                    .collect(),
+            ),
+        };
+        keystrokes.extend(keystroke);
         previous_cr = ch == '\r';
     }
-    events
+    keystrokes
 }
 
 #[cfg(test)]
@@ -772,21 +767,26 @@ mod tests {
 
     #[test]
     fn typing_uses_unicode_and_real_enter() {
-        let events = type_events("aä\r\n😀");
+        let keystrokes = keystrokes("aä\r\n😀");
+        let unicode = |flags, ch: char| FastPathInputEvent::UnicodeKeyboardEvent(flags, ch as u16);
         assert_eq!(
-            events[0],
-            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), 'a' as u16)
+            keystrokes[1],
+            vec![
+                unicode(KeyboardFlags::empty(), 'ä'),
+                unicode(KeyboardFlags::RELEASE, 'ä')
+            ]
         );
+        // One Enter for \r\n.
         assert_eq!(
-            events[3],
-            FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, 'ä' as u16)
+            keystrokes[2],
+            vec![
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1C),
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x1C)
+            ]
         );
-        assert_eq!(
-            events[4],
-            FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1C)
-        );
-        // One Enter for \r\n, then a surrogate pair (two press/release pairs).
-        assert_eq!(events.len(), 4 + 2 + 4);
+        // The surrogate pair is one keystroke of two press/release pairs.
+        assert_eq!(keystrokes[3].len(), 4);
+        assert_eq!(keystrokes.len(), 4);
     }
 
     #[test]

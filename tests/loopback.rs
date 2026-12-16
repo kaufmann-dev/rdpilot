@@ -13,7 +13,7 @@ use ironrdp_server::{DisplayUpdate, KeyboardEvent, MouseButton as ServerButton, 
 use rdpilot::display::DesktopLayout;
 use rdpilot::framebuffer::Rect;
 use rdpilot::input::{self, MouseButton};
-use rdpilot::keymap::{Combination, Layout, type_events};
+use rdpilot::keymap::{Combination, Layout, keystrokes};
 use rdpilot::profile::{Profile, Security};
 use rdpilot::session::{ClipboardMode, Session, SessionConfig, Status};
 
@@ -129,7 +129,7 @@ async fn tls_session_shows_the_desktop_and_forwards_input() {
     .await;
 
     // Text goes as Unicode, independent of the layout.
-    assert!(session.send(type_events("aä")).await);
+    assert!(session.send(keystrokes("aä").concat()).await);
     received(&server, |seen| {
         let typed: Vec<u16> = seen
             .iter()
@@ -233,7 +233,7 @@ async fn agent_reads_and_writes_the_remote_clipboard() {
     .await;
 
     // Agent → remote.
-    hub.write("from the agent".into()).unwrap();
+    hub.write("from the agent".into()).await.unwrap();
     wait_for("the offer", || {
         server
             .clipboard

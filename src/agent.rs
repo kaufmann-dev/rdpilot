@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 
+use crate::clipboard::ClipboardHub;
 use crate::control::protocol::{Button, Point, Request, Response, ScrollDirection};
 use crate::input::{self, MouseButton, WHEEL_NOTCH};
-use crate::keymap::{Combination, Layout, Modifiers, Scancode, sc, type_events};
+use crate::keymap::{Combination, Layout, Modifiers, Scancode, keystrokes, sc};
 use crate::powershell;
 use crate::screenshot::{self, CursorImage, ScreenshotLimits, ScreenshotSpace};
 use crate::session::{Pointer, Session, Status};
@@ -21,8 +22,11 @@ const SETTLE_IDLE: Duration = Duration::from_millis(300);
 const SETTLE_MAX: Duration = Duration::from_secs(3);
 /// Pause between moving the mouse and pressing, so hover effects can follow.
 const HOVER: Duration = Duration::from_millis(30);
-/// Characters typed in one go.
-const TYPE_CHUNK: usize = 64;
+/// Pause after each typed character and each repeated key. Windows mishandles keystrokes that
+/// arrive together: consoles and the Run dialog's autocompletion drop, repeat or reorder them.
+const KEYSTROKE_GAP: Duration = Duration::from_millis(20);
+/// How long after an action a copy on the remote computer may take to arrive.
+const COPY_DELAY: Duration = Duration::from_secs(1);
 /// Longest `wait` and `hold_key`.
 const MAX_WAIT: f64 = 300.0;
 /// How long the Run dialog may take to appear.
@@ -370,12 +374,7 @@ impl Agent {
             Request::Type { text } => {
                 let _busy = Busy::new(self);
                 self.send(session, generation, release_all()).await?;
-                let chars: Vec<char> = text.chars().collect();
-                for chunk in chars.chunks(TYPE_CHUNK) {
-                    let chunk: String = chunk.iter().collect();
-                    self.send(session, generation, type_events(&chunk)).await?;
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
+                self.type_text(session, generation, &text).await?;
                 Response::text("OK")
             }
             Request::Key { text, repeat } => {
@@ -388,6 +387,7 @@ impl Agent {
                 for _ in 0..repeat.clamp(1, 100) {
                     self.send(session, generation, combination.tap_events())
                         .await?;
+                    tokio::time::sleep(KEYSTROKE_GAP).await;
                 }
                 Response::text("OK")
             }
@@ -420,14 +420,17 @@ impl Agent {
                 Response::text("OK")
             }
             Request::ClipboardRead => match &session.clipboard {
-                Some(clipboard) => match clipboard.read().await {
-                    Ok(text) => Response::text(text),
-                    Err(error) => Response::error(error.to_string()),
-                },
+                Some(clipboard) => {
+                    self.await_remote_copy(clipboard, generation).await?;
+                    match clipboard.read().await {
+                        Ok(text) => Response::text(text),
+                        Err(error) => Response::error(error.to_string()),
+                    }
+                }
                 None => Response::error("Clipboard redirection is off."),
             },
             Request::ClipboardWrite { text } => match &session.clipboard {
-                Some(clipboard) => match clipboard.write(text) {
+                Some(clipboard) => match clipboard.write(text).await {
                     Ok(()) => Response::text("OK"),
                     Err(error) => Response::error(error.to_string()),
                 },
@@ -460,7 +463,7 @@ impl Agent {
             ));
         };
         let id = powershell::new_id();
-        if let Err(error) = clipboard.write(powershell::wrap(script, &id)) {
+        if let Err(error) = clipboard.write(powershell::wrap(script, &id)).await {
             return Ok(Response::error(error.to_string()));
         }
         let mut changes = clipboard.subscribe_remote_changes();
@@ -505,12 +508,8 @@ impl Agent {
                     Duration::from_secs(2),
                 )
                 .await;
-            self.send(
-                session,
-                generation,
-                type_events(&powershell::bootstrap(&id)),
-            )
-            .await?;
+            self.type_text(session, generation, &powershell::bootstrap(&id))
+                .await?;
             let enter = Combination::parse("Return", layout).expect("a valid key");
             self.send(session, generation, enter.tap_events()).await?;
         }
@@ -522,7 +521,7 @@ impl Agent {
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 return Ok(Response::error(format!(
-                    "No result from PowerShell after {} seconds. It may still be running, be blocked by policy, or the Run dialog did not accept the command. Take a screenshot to check.",
+                    "No result from PowerShell after {} seconds. It may still be running, or the Run dialog did not take the command, or security software or a policy stopped it. Take a screenshot to check, and do not try again if it was stopped: use the screen instead.",
                     timeout.as_secs()
                 )));
             }
@@ -546,6 +545,41 @@ impl Agent {
                 });
             }
         }
+    }
+
+    /// Types `text` one keystroke at a time.
+    async fn type_text(&self, session: &Session, generation: u64, text: &str) -> Result<(), Stop> {
+        for keystroke in keystrokes(text) {
+            self.send(session, generation, keystroke).await?;
+            tokio::time::sleep(KEYSTROKE_GAP).await;
+        }
+        Ok(())
+    }
+
+    /// Gives a copy that the last action made on the remote computer time to arrive, so a read
+    /// right after `ctrl+c` gets the new text instead of the old.
+    async fn await_remote_copy(
+        &self,
+        clipboard: &ClipboardHub,
+        generation: u64,
+    ) -> Result<(), Stop> {
+        let Some(last) = *lock(&self.last_action) else {
+            return Ok(());
+        };
+        let deadline = last + COPY_DELAY;
+        let mut changes = clipboard.subscribe_remote_changes();
+        while !clipboard.remote_changed_since(last) {
+            self.check(generation)?;
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let slice = (deadline - now).min(STOP_CHECK);
+            if let Ok(Err(_)) = tokio::time::timeout(slice, changes.changed()).await {
+                return Err(Stop::Closed);
+            }
+        }
+        Ok(())
     }
 
     async fn send(
