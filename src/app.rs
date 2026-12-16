@@ -48,8 +48,8 @@ const COPIED_FOR: f64 = 2.0;
 const CARD_WIDTH: f32 = 456.0;
 
 /// The copy buttons, to show which one just copied.
-const COPY_CLAUDE_CODE: u8 = 0;
-const COPY_CLAUDE_DESKTOP: u8 = 1;
+const COPY_COMMAND: u8 = 0;
+const COPY_CONFIG: u8 = 1;
 const COPY_FINGERPRINT: u8 = 2;
 const COPY_PINNED: u8 = 3;
 
@@ -58,7 +58,7 @@ pub struct App {
     agent: Arc<Agent>,
     /// Where `rdpilot-mcp` reaches this app, or why it cannot.
     control: Result<Endpoint, String>,
-    show_claude_setup: bool,
+    show_agent_setup: bool,
     render_state: RenderState,
     store: Option<Store>,
     profiles: Vec<Profile>,
@@ -174,7 +174,7 @@ enum Action {
     Reconnect,
     EditConnection,
     CloseSession,
-    ShowClaudeSetup,
+    ShowAgentSetup,
 }
 
 impl App {
@@ -206,7 +206,7 @@ impl App {
             runtime,
             agent,
             control,
-            show_claude_setup: false,
+            show_agent_setup: false,
             render_state,
             store,
             profiles,
@@ -227,7 +227,7 @@ impl App {
     fn modal_open(&self) -> bool {
         self.editor.is_some()
             || self.prompt.is_some()
-            || self.show_claude_setup
+            || self.show_agent_setup
             || self.confirm_delete.is_some()
     }
 
@@ -387,7 +387,7 @@ impl App {
                     self.editor = Some(Editor::new(saved, false));
                 }
             }
-            Action::ShowClaudeSetup => self.show_claude_setup = true,
+            Action::ShowAgentSetup => self.show_agent_setup = true,
             Action::CloseSession => {
                 self.end_session(ctx);
             }
@@ -433,12 +433,12 @@ impl App {
                         {
                             self.editor = Some(Editor::new(Profile::default(), true));
                         }
-                        if Button::new("Connect Claude…", Kind::Secondary)
+                        if Button::new("Connect agent…", Kind::Secondary)
                             .icon(Icon::Agent)
                             .show(ui)
                             .clicked()
                         {
-                            self.show_claude_setup = true;
+                            self.show_agent_setup = true;
                         }
                     });
                 });
@@ -457,7 +457,9 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         match &self.control {
                             Ok(_) => ui::status_pill(ui, Severity::Success, "Agent ready")
-                                .on_hover_text("Claude can reach rdpilot once you connect it."),
+                                .on_hover_text(
+                                    "An AI agent can reach rdpilot once you connect it.",
+                                ),
                             Err(error) => ui::status_pill(
                                 ui,
                                 Severity::Error,
@@ -480,7 +482,9 @@ impl App {
                             ui::status_pill(ui, Severity::Warning, &notice);
                         }
                         let hint = if self.profiles.is_empty() {
-                            format!("Remote Desktop with Claude  ·  {new_shortcut}: new connection")
+                            format!(
+                                "Remote Desktop for AI agents  ·  {new_shortcut}: new connection"
+                            )
                         } else {
                             format!(
                                 "Click a connection to connect  ·  {new_shortcut}: new connection"
@@ -587,12 +591,12 @@ impl App {
                     if ui::card_link(
                         ui,
                         Icon::Agent,
-                        "Let Claude use the remote desktop",
-                        "Register rdpilot with Claude once",
+                        "Let an AI agent use the remote desktop",
+                        "Register rdpilot as an MCP server once",
                     )
                     .clicked()
                     {
-                        self.show_claude_setup = true;
+                        self.show_agent_setup = true;
                     }
                 });
             });
@@ -865,38 +869,35 @@ impl App {
         }
     }
 
-    fn claude_setup_dialog(&mut self, ctx: &egui::Context) {
-        if !self.show_claude_setup {
+    fn agent_setup_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_agent_setup {
             return;
         }
-        let bridge = claude_bridge_path();
-        let code = format!(
-            "claude mcp add --scope user rdpilot -- \"{}\"",
-            bridge.display()
-        );
-        let desktop = serde_json::to_string_pretty(&serde_json::json!({
-            "mcpServers": { "rdpilot": { "command": bridge.display().to_string() } }
+        let command = bridge_path().display().to_string();
+        let config = serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": { "rdpilot": { "command": command } }
         }))
         .unwrap_or_default();
         let copied = [
-            self.just_copied(ctx, COPY_CLAUDE_CODE),
-            self.just_copied(ctx, COPY_CLAUDE_DESKTOP),
+            self.just_copied(ctx, COPY_COMMAND),
+            self.just_copied(ctx, COPY_CONFIG),
         ];
         let time = ctx.input(|input| input.time);
         let control = self.control.as_ref().map_err(Clone::clone);
         let buttons = [Button::new("Done", Kind::Primary)];
         let response = ui::modal(
             ctx,
-            "claude_setup",
-            "Connect Claude",
+            "agent_setup",
+            "Connect an agent",
             580.0,
             &buttons,
             |ui| {
                 ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "Register rdpilot's MCP server once. While a connection is open here, Claude can then see and \
-                         control the remote desktop. Nothing is installed on the remote computer.",
+                        "Register rdpilot in your AI agent once, as a local (stdio) MCP server. While a connection is \
+                         open here, the agent can then see and control the remote desktop. Nothing is installed on \
+                         the remote computer.",
                     )
                     .color(theme::TEXT_SECONDARY),
                 )
@@ -915,18 +916,18 @@ impl App {
                 };
                 ui.add_space(theme::SPACING_LG);
                 let mut copy = None;
-                ui.label(RichText::new("Claude Code (terminal)").size(12.5).strong());
-                if ui::copy_box(ui, &code, copied[0]) {
-                    copy = Some(COPY_CLAUDE_CODE);
+                ui.label(RichText::new("Server command").size(12.5).strong());
+                if ui::copy_box(ui, &command, copied[0]) {
+                    copy = Some(COPY_COMMAND);
                 }
                 ui.add_space(theme::SPACING);
                 ui.label(
-                    RichText::new("Claude Desktop (claude_desktop_config.json)")
+                    RichText::new("JSON configuration (mcpServers)")
                         .size(12.5)
                         .strong(),
                 );
-                if ui::copy_box(ui, &desktop, copied[1]) {
-                    copy = Some(COPY_CLAUDE_DESKTOP);
+                if ui::copy_box(ui, &config, copied[1]) {
+                    copy = Some(COPY_CONFIG);
                 }
                 ui.add_space(theme::SPACING);
                 ui.add(
@@ -946,7 +947,7 @@ impl App {
             self.copied = Some((id, time));
         }
         if response.clicked.is_some() || response.dismissed {
-            self.show_claude_setup = false;
+            self.show_agent_setup = false;
         }
     }
 
@@ -1540,10 +1541,10 @@ fn toolbar(ctx: &egui::Context, active: &mut ActiveSession, agent: &Agent) -> Op
                     if clicked.clicked() {
                         agent.set_enabled(!agent.is_enabled());
                     }
-                    if ui::icon_button(ui, Icon::Agent, "Connect Claude…", false, "Connect Claude…")
+                    if ui::icon_button(ui, Icon::Agent, "Connect agent…", false, "Connect agent…")
                         .clicked()
                     {
-                        action = Some(Action::ShowClaudeSetup);
+                        action = Some(Action::ShowAgentSetup);
                     }
                     ui::separator(ui);
                     if Button::new("Disconnect", Kind::Danger)
@@ -1667,7 +1668,7 @@ fn local_clipboard_shortcuts(events: &mut [Event]) -> bool {
 }
 
 /// `rdpilot-mcp`, installed next to this program.
-fn claude_bridge_path() -> std::path::PathBuf {
+fn bridge_path() -> std::path::PathBuf {
     let name = if cfg!(windows) {
         "rdpilot-mcp.exe"
     } else {
@@ -1845,7 +1846,7 @@ impl eframe::App for App {
         self.editor_dialog(&ctx);
         self.password_dialog(&ctx);
         self.delete_dialog(&ctx);
-        self.claude_setup_dialog(&ctx);
+        self.agent_setup_dialog(&ctx);
     }
 
     fn on_exit(&mut self) {

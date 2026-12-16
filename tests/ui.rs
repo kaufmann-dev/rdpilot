@@ -338,15 +338,15 @@ fn stopping_the_agent_shows_that_it_is_paused() {
 }
 
 #[test]
-fn claude_setup_shows_how_to_register_the_mcp_server() {
+fn agent_setup_shows_how_to_register_the_mcp_server() {
     let settings = tempfile::tempdir().unwrap();
     let (_runtime, mut harness) = start_app(1.0, Store::at(settings.path()));
     harness.run();
-    harness.get_by_label("Connect Claude…").click();
+    harness.get_by_label("Connect agent…").click();
     harness.run();
     harness.get_by_label("rdpilot is ready for the agent.");
-    harness.get_by_label("Claude Code (terminal)");
-    harness.get_by_label_contains("claude mcp add --scope user rdpilot -- ");
-    // Both the Claude Code command and the Claude Desktop configuration point to it.
+    harness.get_by_label("Server command");
+    harness.get_by_label_contains("\"mcpServers\"");
+    // Both the server command and the JSON configuration point to it.
     assert_eq!(harness.get_all_by_label_contains("rdpilot-mcp").count(), 2);
 }

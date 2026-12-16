@@ -8,8 +8,8 @@ use rmcp::ServiceExt as _;
 const HELP: &str = "\
 rdpilot-mcp: lets an AI agent use the remote desktop of a running rdpilot window.
 
-Register it once with your MCP client, for example:
-  claude mcp add --scope user rdpilot -- /path/to/rdpilot-mcp
+Register it once in your AI agent as a local (stdio) MCP server whose command is
+the path to this program.
 
 Options:
   --image-tier high|standard   image limits of the model: high for Claude 4.7 and later (default),

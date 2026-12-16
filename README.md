@@ -1,11 +1,11 @@
 # RDPilot
 
-[Install](#install) · [Connect](#connect) · [Let Claude control it](#let-claude-control-it) · [Tools](#tools) ·
+[Install](#install) · [Connect](#connect) · [Let an agent control it](#let-an-agent-control-it) · [Tools](#tools) ·
 [Development](#development)
 
 A fast, sharp remote desktop (RDP) client for Windows, macOS and Linux. It shows the remote screen pixel for pixel, with
-lossless codecs and at the full resolution of HiDPI displays. Its MCP server lets Claude or another AI agent on the same
-computer see and control the remote desktop, without installing anything on the remote computer.
+lossless codecs and at the full resolution of HiDPI displays. Its MCP server lets an AI agent on the same computer see and
+control the remote desktop, without installing anything on the remote computer.
 
 ## Install
 
@@ -62,34 +62,32 @@ On the first connect, RDPilot shows the server certificate's fingerprint. Choose
 trusted server later shows a different certificate, RDPilot warns that it changed and shows both fingerprints.
 
 The toolbar opens when the pointer touches the small handle at the top centre: **Full screen** (Ctrl+Alt+Enter),
-**Ctrl+Alt+Del**, **Win**, **Shared folder**, **Stop agent**, **Connect Claude…** and **Disconnect**; hover a button for
+**Ctrl+Alt+Del**, **Win**, **Shared folder**, **Stop agent**, **Connect agent…** and **Disconnect**; hover a button for
 its name. Resizing the window changes the remote resolution, so the picture never gets scaled.
 
-## Let Claude control it
+## Let an agent control it
 
-Register `rdpilot-mcp` once. **Connect Claude…** on the start screen or in the toolbar shows the commands with the right
-path.
+Register `rdpilot-mcp` once in your AI agent as a local (stdio) MCP server; it needs no arguments. **Connect agent…** on
+the start screen or in the toolbar shows its path and an `mcpServers` JSON entry to copy.
 
-| Installed with | Claude Code                                                                                   |
-| -------------- | --------------------------------------------------------------------------------------------- |
-| Windows        | `claude mcp add --scope user rdpilot -- "$env:LOCALAPPDATA\RDPilot\rdpilot-mcp.exe"`          |
-| macOS          | `claude mcp add --scope user rdpilot -- /Applications/RDPilot.app/Contents/MacOS/rdpilot-mcp` |
-| `.deb`, `.rpm` | `claude mcp add --scope user rdpilot -- /usr/bin/rdpilot-mcp`                                 |
+| Installed with | Path to `rdpilot-mcp`                                  |
+| -------------- | ------------------------------------------------------ |
+| Windows        | `%LOCALAPPDATA%\RDPilot\rdpilot-mcp.exe`               |
+| macOS          | `/Applications/RDPilot.app/Contents/MacOS/rdpilot-mcp` |
+| `.deb`, `.rpm` | `/usr/bin/rdpilot-mcp`                                 |
 
-For Claude Desktop, the dialog also shows the entry for `claude_desktop_config.json`.
-
-Then open a connection in RDPilot and give Claude a task. While the agent acts, a blue frame appears and your mouse and
+Then open a connection in RDPilot and give the agent a task. While the agent acts, a blue frame appears and your mouse and
 keyboard pause. **Stop agent** ends the current action at once and refuses further ones; **Agent paused** shows at the
 bottom until you choose **Allow**. With several RDPilot windows open, the agent picks one by its connection name.
 
 | `rdpilot-mcp` option   | Default     | Meaning                                                                  |
 | ---------------------- | ----------- | ------------------------------------------------------------------------ |
-| `--image-tier`         | `high`      | `high` for Claude 4.7 and later, `standard` for older models             |
+| `--image-tier`         | `high`      | `high` for Claude 4.7 and later, `standard` for older or other models    |
 | `--max-screenshot WxH` | `1920x1080` | Largest screenshot; `zoom` shows details at the remote's full resolution |
 
 ## Tools
 
-The computer tools match Claude's built-in computer-use tools, so Claude uses them without extra instructions.
+The computer tools follow Anthropic's computer-use tool definitions, so agents that know them need no extra instructions.
 Screenshots wait until the remote screen has stopped changing after the last action.
 
 | Tools                                                                                          | Purpose                      |
