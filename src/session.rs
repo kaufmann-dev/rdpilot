@@ -467,6 +467,10 @@ fn handle_output(
             let _ = response.send(AutoReconnectDecision::Continue);
         }
         RdpOutputEvent::LogonError(info) => warn!(?info, "logon problem"),
+        RdpOutputEvent::DisplayResizeFallback(reason) => warn!(
+            ?reason,
+            "the remote computer did not resize the desktop in the session; reconnecting at the new size"
+        ),
         RdpOutputEvent::ConnectionFailure(error) => {
             let seen = seen_certificate
                 .lock()

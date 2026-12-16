@@ -81,6 +81,14 @@ egui_kittest = { version = "0.38.0", default-features = false, features = ["efra
 image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = "3.27"
 
+# The published ironrdp-client 0.2.0 and ironrdp-session 0.14.1 with IronRDP's fix "complete
+# RDPGFX resizes on graphics reset" (Devolutions/IronRDP#2743) applied. Without it, Windows
+# resizes the desktop in the session but IronRDP reconnects 3 s later, which with TLS shows the
+# Windows logon. Remove `vendor/` and this section once a release on crates.io has the fix.
+[patch.crates-io]
+ironrdp-client = { path = "vendor/ironrdp-client" }
+ironrdp-session = { path = "vendor/ironrdp-session" }
+
 [profile.release]
 codegen-units = 1
 lto = "thin"
