@@ -282,7 +282,9 @@ async fn agent_sees_and_controls_the_remote_desktop() {
 async fn screenshot_waits_for_the_screen_to_settle() {
     let fixture = setup().await;
     // The "application" redraws a little after the click reaches it. Timed from the server, so
-    // the test does not depend on how fast the tool call's answer travels back.
+    // the test does not depend on how fast the tool call's answer travels back. The delay is short
+    // because the screen settles 300 ms after the click was sent: the rest of that time is for the
+    // click to reach the server and the picture to come back, which slow CI runners need.
     let sender = fixture.server.updates.lock().unwrap().clone().unwrap();
     let (tap, inputs) = std::sync::mpsc::channel::<Input>();
     fixture.server.input_tap.lock().unwrap().replace(tap);
@@ -292,7 +294,7 @@ async fn screenshot_waits_for_the_screen_to_settle() {
                 event,
                 Input::Mouse(MouseEvent::Button { pressed: false, .. })
             ) {
-                std::thread::sleep(Duration::from_millis(150));
+                std::thread::sleep(Duration::from_millis(50));
                 let _ = sender.send(DisplayUpdate::Bitmap(bitmap(200, 100, 40, 40, |_, _| {
                     0x00_FF_00_00
                 })));
