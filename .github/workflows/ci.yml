@@ -37,6 +37,9 @@ jobs:
     # The oldest runner, so that the packages also work with older system libraries.
     runs-on: ubuntu-22.04
     timeout-minutes: 45
+    env:
+      # With full debug info every test program takes about 1 GB, which fills the runner's disk.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v7
       - name: Install software graphics and a virtual display
