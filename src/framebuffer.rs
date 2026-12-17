@@ -2,7 +2,6 @@
 //! uploads only those regions to the GPU, and the agent reads screenshots and change times
 //! from it.
 
-use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -10,8 +9,6 @@ use tokio::sync::watch;
 
 /// More separate dirty regions than this are uploaded as one full frame.
 const MAX_DIRTY_RECTS: usize = 32;
-/// How many recent updates are remembered for "what changed since frame N".
-const HISTORY: usize = 256;
 /// The server sends `0x00RRGGBB`; stored pixels get an opaque alpha so the GPU can show them
 /// as they are.
 const OPAQUE: u32 = 0xFF00_0000;
@@ -46,17 +43,6 @@ impl Rect {
         self.y + self.height
     }
 
-    pub fn union(&self, other: &Rect) -> Rect {
-        let x = self.x.min(other.x);
-        let y = self.y.min(other.y);
-        Rect::new(
-            x,
-            y,
-            self.right().max(other.right()) - x,
-            self.bottom().max(other.bottom()) - y,
-        )
-    }
-
     /// Clips to a `width` × `height` area; `None` when nothing is left.
     pub fn clip(&self, width: u32, height: u32) -> Option<Rect> {
         let right = self.right().min(width);
@@ -83,7 +69,6 @@ pub struct Framebuffer {
     frame: u64,
     last_change: Instant,
     gpu_dirty: GpuDirty,
-    history: VecDeque<(u64, Rect)>,
 }
 
 impl Default for Framebuffer {
@@ -95,7 +80,6 @@ impl Default for Framebuffer {
             frame: 0,
             last_change: Instant::now(),
             gpu_dirty: GpuDirty::None,
-            history: VecDeque::new(),
         }
     }
 }
@@ -129,7 +113,6 @@ impl Framebuffer {
             self.height = height;
             self.pixels = vec![0; width as usize * height as usize];
             self.gpu_dirty = GpuDirty::Full;
-            self.history.clear();
         }
     }
 
@@ -167,7 +150,6 @@ impl Framebuffer {
         self.width = width;
         self.height = height;
         self.pixels = buffer;
-        self.history.clear();
         self.gpu_dirty = GpuDirty::Full;
         self.changed(Rect::new(0, 0, width, height));
     }
@@ -175,10 +157,6 @@ impl Framebuffer {
     fn changed(&mut self, rect: Rect) {
         self.frame += 1;
         self.last_change = Instant::now();
-        if self.history.len() == HISTORY {
-            self.history.pop_front();
-        }
-        self.history.push_back((self.frame, rect));
         let full_area = u64::from(self.width) * u64::from(self.height);
         self.gpu_dirty = match std::mem::take(&mut self.gpu_dirty) {
             GpuDirty::Full => GpuDirty::Full,
@@ -203,25 +181,6 @@ impl Framebuffer {
     /// Marks everything for upload, for example after the window was hidden.
     pub fn invalidate_gpu(&mut self) {
         self.gpu_dirty = GpuDirty::Full;
-    }
-
-    /// Bounding box of everything that changed after `frame`, if anything did.
-    pub fn changed_since(&self, frame: u64) -> Option<Rect> {
-        if frame >= self.frame {
-            return None;
-        }
-        let covered = self
-            .history
-            .front()
-            .is_some_and(|(first, _)| *first <= frame + 1);
-        if !covered {
-            return Some(Rect::new(0, 0, self.width, self.height));
-        }
-        self.history
-            .iter()
-            .filter(|(number, _)| *number > frame)
-            .map(|(_, rect)| *rect)
-            .reduce(|a, b| a.union(&b))
     }
 
     /// Copies a region (clipped to the desktop) as tightly packed pixels.
@@ -340,16 +299,6 @@ mod tests {
         fb.apply(&vec![1; 60 * 100], 100, 100, Rect::new(0, 0, 60, 100));
         fb.apply(&[1], 100, 100, Rect::new(99, 99, 1, 1));
         assert_eq!(fb.take_gpu_dirty(), GpuDirty::Full);
-    }
-
-    #[test]
-    fn changed_since_unions_later_updates() {
-        let mut fb = framebuffer(10, 10);
-        let start = fb.frame();
-        fb.apply(&[1], 10, 10, Rect::new(1, 1, 1, 1));
-        fb.apply(&[1], 10, 10, Rect::new(5, 6, 1, 1));
-        assert_eq!(fb.changed_since(start), Some(Rect::new(1, 1, 5, 6)));
-        assert_eq!(fb.changed_since(fb.frame()), None);
     }
 
     #[test]

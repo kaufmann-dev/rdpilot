@@ -51,13 +51,13 @@ If you used a browser and see the warning:
 
 Choose **New connection** and enter the server (`pc.example.com` or `pc:3389`), domain, user name and password.
 
-| Setting        | Meaning                                                                                                        |
-| -------------- | -------------------------------------------------------------------------------------------------------------- |
-| Security       | **NLA** (default) or **TLS** for servers without Network Level Authentication, like Remmina's "TLS" setting    |
-| Keyboard       | The remote computer's keyboard layout; the agent needs it for shortcuts such as `ctrl+z`                       |
-| Password       | Kept in the system keychain when **Remember password** is on, otherwise asked for on every connect             |
-| Share a folder | A local folder that the remote computer sees as `\\tsclient\rdpilot`; the toolbar's **Shared folder** opens it |
-| Desktop size   | **Window** (default) follows the window; **Fixed** keeps one size at 100 %, so agent screenshots are unscaled  |
+| Setting        | Meaning                                                                                                               |
+| -------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Security       | **NLA** (default) or **TLS** for servers without Network Level Authentication, like Remmina's "TLS" setting           |
+| Keyboard       | The keyboard layout Windows uses there; if it differs, the agent's shortcuts such as `ctrl+z` can press the wrong key |
+| Password       | Kept in the system keychain when **Remember password** is on, otherwise asked for on every connect                    |
+| Share a folder | A local folder that the remote computer sees as `\\tsclient\rdpilot`; the toolbar's **Shared folder** opens it        |
+| Desktop size   | **Window** (default) follows the window; **Fixed** keeps one size at 100 %, so agent screenshots are unscaled         |
 
 On the first connect, RDPilot shows the server certificate's fingerprint. Choose **Always trust** or **Trust once**. If a
 trusted server later shows a different certificate, RDPilot warns that it changed and shows both fingerprints.
@@ -96,19 +96,14 @@ connection's **Desktop size** to **Fixed** at that size (1920x1080 by default), 
 The computer tools follow Anthropic's computer-use tool definitions, so agents that know them need no extra instructions.
 Screenshots wait until the remote screen has stopped changing after the last action.
 
-| Tools                                                                                          | Purpose                      |
-| ---------------------------------------------------------------------------------------------- | ---------------------------- |
-| `screenshot`, `zoom`                                                                           | See the screen or a detail   |
-| `left_click`, `right_click`, `middle_click`, `double_click`, `triple_click`, `left_click_drag` | Click and drag               |
-| `mouse_move`, `left_mouse_down`, `left_mouse_up`, `cursor_position`, `scroll`                  | Move the mouse and scroll    |
-| `type`, `key`, `hold_key`, `wait`                                                              | Type, press keys and wait    |
-| `clipboard_read`, `clipboard_write`                                                            | Use the remote clipboard     |
-| `run_powershell`                                                                               | Run a script, get its output |
-| `status`                                                                                       | Connection and settings      |
-
-`run_powershell` opens the Run dialog (Win+R) and passes the script through the clipboard; PowerShell runs it only if the
-clipboard still holds that script. It overwrites the remote clipboard, and with it your local one, and it fails if the
-server blocks clipboard redirection or the Run dialog, or if security software stops it.
+| Tools                                                                                          | Purpose                    |
+| ---------------------------------------------------------------------------------------------- | -------------------------- |
+| `screenshot`, `zoom`                                                                           | See the screen or a detail |
+| `left_click`, `right_click`, `middle_click`, `double_click`, `triple_click`, `left_click_drag` | Click and drag             |
+| `mouse_move`, `left_mouse_down`, `left_mouse_up`, `cursor_position`, `scroll`                  | Move the mouse and scroll  |
+| `type`, `key`, `hold_key`, `wait`                                                              | Type, press keys and wait  |
+| `clipboard_read`, `clipboard_write`                                                            | Use the remote clipboard   |
+| `status`                                                                                       | Connection and settings    |
 
 ## Development
 

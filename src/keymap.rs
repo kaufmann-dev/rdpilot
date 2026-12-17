@@ -55,6 +55,17 @@ impl Scancode {
             ],
         }
     }
+
+    /// Fast-path events for pressing and releasing this key.
+    pub fn tap_events(self) -> Vec<FastPathInputEvent> {
+        let mut events = self.events(true);
+        events.extend(self.events(false));
+        events
+    }
+
+    pub fn is_modifier(self) -> bool {
+        sc::MODIFIERS.contains(&self)
+    }
 }
 
 pub mod sc {
@@ -135,6 +146,17 @@ pub mod sc {
         code: 0x45,
         prefix: Prefix::E1,
     };
+
+    pub const MODIFIERS: [Scancode; 8] = [
+        SHIFT_LEFT,
+        SHIFT_RIGHT,
+        CONTROL_LEFT,
+        CONTROL_RIGHT,
+        ALT_LEFT,
+        ALT_RIGHT,
+        SUPER_LEFT,
+        SUPER_RIGHT,
+    ];
 
     /// Letter keys by their US position, `a` to `z`.
     pub const LETTERS: [Scancode; 26] = [
@@ -611,6 +633,15 @@ impl Combination {
         Ok(Self { keys })
     }
 
+    /// The key itself and the keys to hold around it.
+    pub fn split(&self) -> (Scancode, &[Scancode]) {
+        let (main, held) = self
+            .keys
+            .split_last()
+            .expect("a combination has at least one key");
+        (*main, held)
+    }
+
     /// Fast-path events pressing all keys in order, then releasing them in reverse.
     pub fn tap_events(&self) -> Vec<FastPathInputEvent> {
         let mut events: Vec<_> = self.keys.iter().flat_map(|key| key.events(true)).collect();
@@ -622,18 +653,13 @@ impl Combination {
 /// The keystrokes typing `text`, one per character, with Unicode keyboard events, which work
 /// with any remote layout. Line breaks and tabs are the Enter and Tab keys.
 pub fn keystrokes(text: &str) -> Vec<Vec<FastPathInputEvent>> {
-    let tap = |key: Scancode| {
-        let mut events = key.events(true);
-        events.extend(key.events(false));
-        events
-    };
     let mut keystrokes = Vec::new();
     let mut previous_cr = false;
     for ch in text.chars() {
         let keystroke = match ch {
             '\n' if previous_cr => None,
-            '\r' | '\n' => Some(tap(sc::ENTER)),
-            '\t' => Some(tap(sc::TAB)),
+            '\r' | '\n' => Some(sc::ENTER.tap_events()),
+            '\t' => Some(sc::TAB.tap_events()),
             // Both halves of a surrogate pair belong to one keystroke.
             _ => Some(
                 ch.encode_utf16(&mut [0; 2])

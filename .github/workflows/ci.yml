@@ -88,7 +88,7 @@ jobs:
             '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
             | timeout 10 rdpilot-mcp > tools.json
           cat tools.json
-          for tool in screenshot zoom left_click left_click_drag scroll type key run_powershell status; do
+          for tool in screenshot zoom left_click left_click_drag scroll type key status; do
             grep -q "\"name\":\"$tool\"" tools.json
           done
       - name: Install the rpm on Fedora

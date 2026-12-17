@@ -11,7 +11,7 @@ use common::{
 };
 use ironrdp_server::{DisplayUpdate, KeyboardEvent, MouseButton as ServerButton, MouseEvent};
 use rdpilot::display::DesktopLayout;
-use rdpilot::framebuffer::Rect;
+use rdpilot::framebuffer::{GpuDirty, Rect};
 use rdpilot::input::{self, MouseButton};
 use rdpilot::keymap::{Combination, Layout, keystrokes};
 use rdpilot::profile::{Profile, Security};
@@ -71,7 +71,7 @@ async fn tls_session_shows_the_desktop_and_forwards_input() {
     .await;
 
     // A later update only changes its own region.
-    let before = session.framebuffer.lock().frame();
+    session.framebuffer.lock().take_gpu_dirty();
     let sender = server.updates.lock().unwrap().clone().unwrap();
     sender
         .send(DisplayUpdate::Bitmap(bitmap(40, 30, 16, 8, |_, _| {
@@ -83,8 +83,7 @@ async fn tls_session_shows_the_desktop_and_forwards_input() {
     })
     .await;
     assert!(picture_matches(&session, Rect::new(0, 0, 40, 30), pattern));
-    let changed = session.framebuffer.lock().changed_since(before).unwrap();
-    assert!(changed.x <= 40 && changed.y <= 30 && changed.right() >= 56 && changed.bottom() >= 38);
+    assert_ne!(session.framebuffer.lock().take_gpu_dirty(), GpuDirty::None);
 
     // Mouse.
     assert!(

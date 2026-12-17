@@ -91,10 +91,6 @@ pub enum Request {
     ClipboardWrite {
         text: String,
     },
-    RunPowershell {
-        script: String,
-        timeout_ms: u64,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

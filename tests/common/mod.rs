@@ -101,31 +101,13 @@ pub enum Input {
     Mouse(MouseEvent),
 }
 
-/// Optionally receives a copy of the keyboard input and mouse buttons as they arrive.
+/// Optionally receives a copy of the mouse buttons as they arrive.
 pub type InputTap = Arc<Mutex<Option<std::sync::mpsc::Sender<Input>>>>;
 
 struct InputHandler(std::sync::mpsc::Sender<Input>, InputTap);
 
 impl RdpServerInputHandler for InputHandler {
     fn keyboard(&mut self, event: KeyboardEvent) {
-        if let Some(tap) = self.1.lock().unwrap().as_ref() {
-            let copy = match &event {
-                KeyboardEvent::Pressed {
-                    code,
-                    extended,
-                    extended1,
-                } => Some(KeyboardEvent::Pressed {
-                    code: *code,
-                    extended: *extended,
-                    extended1: *extended1,
-                }),
-                KeyboardEvent::UnicodePressed(unit) => Some(KeyboardEvent::UnicodePressed(*unit)),
-                _ => None,
-            };
-            if let Some(copy) = copy {
-                let _ = tap.send(Input::Keyboard(copy));
-            }
-        }
         let _ = self.0.send(Input::Keyboard(event));
     }
 

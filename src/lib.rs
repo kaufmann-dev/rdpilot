@@ -10,7 +10,6 @@ pub mod framebuffer;
 pub mod input;
 pub mod keymap;
 pub mod mcp;
-pub mod powershell;
 pub mod profile;
 pub mod render;
 pub mod screenshot;

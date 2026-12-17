@@ -20,7 +20,7 @@ use rmcp::service::{RoleClient, RunningService};
 use serde_json::{Value, json};
 
 /// The 17 members of Claude's computer-use toolset and rdpilot's additions.
-const TOOLS: [&str; 21] = [
+const TOOLS: [&str; 20] = [
     "clipboard_read",
     "clipboard_write",
     "cursor_position",
@@ -34,7 +34,6 @@ const TOOLS: [&str; 21] = [
     "middle_click",
     "mouse_move",
     "right_click",
-    "run_powershell",
     "screenshot",
     "scroll",
     "status",
@@ -83,13 +82,13 @@ async fn setup() -> Fixture {
         Some(server.fingerprint.clone()),
         ClipboardMode::Agent,
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while !(session.status().is_connected()
         && session.framebuffer.lock().frame() > 0
         && session.clipboard.as_ref().is_some_and(|c| c.is_ready()))
     {
         assert!(!session.status().is_finished(), "{:?}", session.status());
-        assert!(std::time::Instant::now() < deadline, "never connected");
+        assert!(Instant::now() < deadline, "never connected");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
@@ -155,10 +154,10 @@ impl Fixture {
 
     async fn wait_for_input(&self, mut done: impl FnMut(&[Input]) -> bool) {
         let mut seen = Vec::new();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while !done(&seen) {
             assert!(
-                std::time::Instant::now() < deadline,
+                Instant::now() < deadline,
                 "server never got the input: {seen:?}"
             );
             while let Ok(event) = self.server.input.try_recv() {
@@ -440,116 +439,95 @@ async fn without_a_running_app_the_agent_is_told_what_to_do() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn powershell_runs_through_the_run_dialog_and_the_clipboard() {
-    let fixture = setup().await;
-    let server_clipboard = fixture.server.clipboard.clone();
-    let updates = fixture.server.updates.lock().unwrap().clone().unwrap();
-
-    // The test server plays Windows: Win+R opens a dialog (the screen changes), and after Enter
-    // "PowerShell" reads the script from the clipboard and answers on the clipboard.
-    let (keys_sender, keys) = std::sync::mpsc::channel::<Input>();
-    fixture
-        .server
-        .input_tap
-        .lock()
-        .unwrap()
-        .replace(keys_sender);
-    let windows = std::thread::spawn(move || {
-        let mut typed = Vec::new();
-        let mut dialog_open = false;
-        while let Ok(event) = keys.recv_timeout(Duration::from_secs(10)) {
-            match event {
-                Input::Keyboard(KeyboardEvent::Pressed {
-                    code: 0x5B,
-                    extended: true,
-                    ..
-                }) => {}
-                Input::Keyboard(KeyboardEvent::Pressed { code: 0x13, .. }) if !dialog_open => {
-                    dialog_open = true;
-                    // Dialog-sized, as the agent ignores small changes such as a caret.
-                    updates
-                        .send(DisplayUpdate::Bitmap(bitmap(10, 90, 260, 100, |_, _| {
-                            0x00_F0_F0_F0
-                        })))
-                        .unwrap();
-                }
-                Input::Keyboard(KeyboardEvent::UnicodePressed(unit)) => typed.push(unit),
-                Input::Keyboard(KeyboardEvent::Pressed { code: 0x1C, .. }) if dialog_open => break,
-                _ => {}
-            }
-        }
-        String::from_utf16(&typed).unwrap()
-    });
-
-    let call = {
-        let client = fixture.client.clone();
-        tokio::spawn(async move {
-            let arguments = json!({ "script": "Get-Date" });
-            let Value::Object(arguments) = arguments else {
-                unreachable!()
-            };
-            let result = client
-                .call_tool(CallToolRequestParams::new("run_powershell").with_arguments(arguments))
-                .await
-                .unwrap();
-            serde_json::to_value(result).unwrap()
+/// Key presses and releases by scancode, and left button changes as `0`, in order of arrival.
+fn key_and_button_order(seen: &[Input]) -> Vec<(u8, bool)> {
+    seen.iter()
+        .filter_map(|event| match event {
+            Input::Keyboard(KeyboardEvent::Pressed { code, .. }) => Some((*code, true)),
+            Input::Keyboard(KeyboardEvent::Released { code, .. }) => Some((*code, false)),
+            Input::Mouse(MouseEvent::Button {
+                button: ServerButton::Left,
+                pressed,
+                ..
+            }) => Some((0, *pressed)),
+            _ => None,
         })
-    };
-
-    let typed = tokio::task::spawn_blocking(move || windows.join().unwrap())
-        .await
-        .unwrap();
-
-    // "PowerShell" pastes the script and answers.
-    server_clipboard.paste();
-    let script = loop {
-        if let Some(text) = server_clipboard.lock().unwrap().received.clone() {
-            break text;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
-    assert!(script.contains("Get-Date"));
-    let id = script
-        .split("RUN:")
-        .nth(1)
-        .unwrap()
-        .split(':')
-        .next()
-        .unwrap()
-        .to_owned();
-    // The typed command runs the clipboard only while it holds this script.
-    assert_eq!(typed, rdpilot::powershell::bootstrap(&id));
-    assert!(script.starts_with(&format!("#run:{id}\r\n")));
-    server_clipboard.offer(&format!("RUN:{id}:ok\r\nMonday, 14 December 2026\r\n"));
-
-    let result = tokio::time::timeout(Duration::from_secs(20), call)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_ne!(result["isError"], json!(true), "{result}");
-    assert_eq!(result["content"][0]["text"], "Monday, 14 December 2026");
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn powershell_types_nothing_when_the_run_dialog_does_not_open() {
+async fn modifiers_are_held_around_the_click() {
     let fixture = setup().await;
-    // This server ignores Win+R, as a computer with the Run dialog disabled would.
-    let result = fixture
-        .call(
-            "run_powershell",
-            json!({ "script": "Get-Date", "timeout_ms": 1000 }),
+    let started = Instant::now();
+    fixture
+        .ok_text(
+            "left_click",
+            json!({ "coordinate": [10, 20], "text": "ctrl+shift" }),
         )
         .await;
-    assert_eq!(result["isError"], json!(true));
+    // Each of the two keys goes down and up with a pause of 20 ms, not all in one packet.
     assert!(
-        result["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("did not open")
+        started.elapsed() >= Duration::from_millis(80),
+        "pressed in {:?}",
+        started.elapsed()
     );
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let typed = std::iter::from_fn(|| fixture.server.input.try_recv().ok())
-        .any(|event| matches!(event, Input::Keyboard(KeyboardEvent::UnicodePressed(_))));
-    assert!(!typed, "the command was typed although no dialog opened");
+    let (ctrl, shift, button) = (0x1D, 0x2A, 0);
+    fixture
+        .wait_for_input(|seen| {
+            key_and_button_order(seen).ends_with(&[
+                (ctrl, true),
+                (shift, true),
+                (button, true),
+                (button, false),
+                (shift, false),
+                (ctrl, false),
+            ])
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_key_repeats_but_a_held_modifier_does_not() {
+    let fixture = setup().await;
+    let presses = |seen: &[Input], code: u8| {
+        key_and_button_order(seen)
+            .iter()
+            .filter(|key| **key == (code, true))
+            .count()
+    };
+
+    // Shift+A for a second: both stay down, and after half a second A repeats.
+    let (shift, a) = (0x2A, 0x1E);
+    fixture
+        .ok_text("hold_key", json!({ "text": "shift+a", "duration": 1.0 }))
+        .await;
+    fixture
+        .wait_for_input(|seen| {
+            key_and_button_order(seen).ends_with(&[(a, true), (a, false), (shift, false)])
+                && presses(seen, a) >= 3
+                && presses(seen, shift) == 1
+        })
+        .await;
+
+    // Shorter than the delay before repeating: pressed once.
+    let b = 0x30;
+    fixture
+        .ok_text("hold_key", json!({ "text": "b", "duration": 0.2 }))
+        .await;
+    fixture
+        .wait_for_input(|seen| {
+            key_and_button_order(seen).ends_with(&[(b, true), (b, false)]) && presses(seen, b) == 1
+        })
+        .await;
+
+    let ctrl = 0x1D;
+    fixture
+        .ok_text("hold_key", json!({ "text": "ctrl", "duration": 0.8 }))
+        .await;
+    fixture
+        .wait_for_input(|seen| {
+            key_and_button_order(seen).ends_with(&[(ctrl, true), (ctrl, false)])
+                && presses(seen, ctrl) == 1
+        })
+        .await;
 }

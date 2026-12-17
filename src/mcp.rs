@@ -136,18 +136,6 @@ pub struct ClipboardWriteParams {
     pub session: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema)]
-pub struct PowershellParams {
-    /// The PowerShell script to run (Windows PowerShell 5.1, as the logged-on user).
-    pub script: String,
-    /// How long to wait for the result, in milliseconds (default 60000, at most 600000).
-    #[serde(default)]
-    pub timeout_ms: Option<u64>,
-    /// Name of the rdpilot connection; only needed when several are open.
-    #[serde(default)]
-    pub session: Option<String>,
-}
-
 /// The MCP server.
 #[derive(Clone)]
 pub struct Bridge {
@@ -453,7 +441,9 @@ impl Bridge {
         self.call(params.session, request).await
     }
 
-    #[tool(description = "Hold a key or key combination down for a number of seconds.")]
+    #[tool(
+        description = "Hold a key or key combination down for a number of seconds. Like on a real keyboard, the key repeats while held."
+    )]
     async fn hold_key(
         &self,
         Parameters(params): Parameters<HoldKeyParams>,
@@ -504,20 +494,6 @@ impl Bridge {
     }
 
     #[tool(
-        description = "Run a PowerShell script on the remote computer and return its output. Faster and more exact than reading the screen, for example to read files, settings or processes. Nothing is installed: rdpilot opens the Run dialog (Win+R) and passes the script through the clipboard, so the remote clipboard is overwritten (and with it the user's local clipboard, which rdpilot keeps in sync) and a window may flash. Fails if the server blocks clipboard redirection or the Run dialog, or if security software stops it."
-    )]
-    async fn run_powershell(
-        &self,
-        Parameters(params): Parameters<PowershellParams>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let request = Request::RunPowershell {
-            script: params.script,
-            timeout_ms: params.timeout_ms.unwrap_or(60_000),
-        };
-        self.call(params.session, request).await
-    }
-
-    #[tool(
         description = "Put text on the remote computer's clipboard, ready to paste with ctrl+v. Faster than typing long texts."
     )]
     async fn clipboard_write(
@@ -535,7 +511,7 @@ impl Bridge {
 #[tool_handler(
     router = self.tool_router,
     name = "rdpilot",
-    instructions = "This is your computer-use toolset. It operates a remote Windows desktop through the user's rdpilot RDP connection. Coordinates are pixels of the latest full screenshot, also after zoom. Screenshots wait until the screen has settled, so take one to see the result of your actions. End each group of actions with a screenshot. For exact information such as file contents, settings or processes, run_powershell is faster than screenshots. The user can watch and pause you at any time."
+    instructions = "This is your computer-use toolset. It operates a remote Windows desktop through the user's rdpilot RDP connection. Coordinates are pixels of the latest full screenshot, also after zoom. Screenshots wait until the screen has settled, so take one to see the result of your actions. End each group of actions with a screenshot. The user can watch and pause you at any time."
 )]
 impl ServerHandler for Bridge {}
 

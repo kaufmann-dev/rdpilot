@@ -12,7 +12,6 @@ use crate::clipboard::ClipboardHub;
 use crate::control::protocol::{Button, Point, Request, Response, ScrollDirection};
 use crate::input::{self, MouseButton, WHEEL_NOTCH};
 use crate::keymap::{Combination, Layout, Modifiers, Scancode, keystrokes, sc};
-use crate::powershell;
 use crate::screenshot::{self, CursorImage, ScreenshotLimits, ScreenshotSpace};
 use crate::session::{Pointer, Session, Status};
 
@@ -22,18 +21,18 @@ const SETTLE_IDLE: Duration = Duration::from_millis(300);
 const SETTLE_MAX: Duration = Duration::from_secs(3);
 /// Pause between moving the mouse and pressing, so hover effects can follow.
 const HOVER: Duration = Duration::from_millis(30);
-/// Pause after each typed character and each repeated key. Windows mishandles keystrokes that
-/// arrive together: consoles and the Run dialog's autocompletion drop, repeat or reorder them.
+/// Pause between keystrokes, also between the keys of a combination. Windows mishandles keys
+/// that arrive together: consoles and the Run dialog's autocompletion drop, repeat or reorder
+/// characters, and the second of two modifiers can come after the click it was meant for.
 const KEYSTROKE_GAP: Duration = Duration::from_millis(20);
+/// A held key starts repeating after this long, as Windows' default settings have it.
+const REPEAT_DELAY: Duration = Duration::from_millis(500);
+/// Pause between the repeats of a held key.
+const REPEAT_INTERVAL: Duration = Duration::from_millis(33);
 /// How long after an action a copy on the remote computer may take to arrive.
 const COPY_DELAY: Duration = Duration::from_secs(1);
 /// Longest `wait` and `hold_key`.
 const MAX_WAIT: f64 = 300.0;
-/// How long the Run dialog may take to appear.
-const RUN_DIALOG_TIMEOUT: Duration = Duration::from_secs(2);
-/// Smallest change, in desktop pixels, that counts as the Run dialog opening (it is about
-/// 400 × 200 at 100 %), so a blinking caret or the clock does not.
-const RUN_DIALOG_MIN: (u32, u32) = (240, 100);
 /// How often a long wait checks whether the user stopped the agent.
 const STOP_CHECK: Duration = Duration::from_millis(200);
 
@@ -384,9 +383,12 @@ impl Agent {
                 };
                 let _busy = Busy::new(self);
                 self.send(session, generation, release_all()).await?;
+                let (main, modifiers) = combination.split();
                 for _ in 0..repeat.clamp(1, 100) {
-                    self.send(session, generation, combination.tap_events())
-                        .await?;
+                    self.keys(session, generation, modifiers, true).await?;
+                    // In one go, so that stopping the agent never leaves the key pressed.
+                    self.send(session, generation, main.tap_events()).await?;
+                    self.keys(session, generation, modifiers, false).await?;
                     tokio::time::sleep(KEYSTROKE_GAP).await;
                 }
                 Response::text("OK")
@@ -398,25 +400,19 @@ impl Agent {
                 };
                 let _busy = Busy::new(self);
                 self.send(session, generation, release_all()).await?;
-                let press: Vec<_> = combination
-                    .keys
-                    .iter()
-                    .flat_map(|key| key.events(true))
-                    .collect();
-                let release: Vec<_> = combination
-                    .keys
-                    .iter()
-                    .rev()
-                    .flat_map(|key| key.events(false))
-                    .collect();
-                self.send(session, generation, press).await?;
-                let held = self.sleep(generation, seconds).await;
-                session.try_send(release);
+                let (main, modifiers) = combination.split();
+                self.keys(session, generation, modifiers, true).await?;
+                self.send(session, generation, main.events(true)).await?;
+                let held = self
+                    .hold(session, generation, main, wait_time(seconds))
+                    .await;
+                session.try_send(main.events(false));
                 held?;
+                self.keys(session, generation, modifiers, false).await?;
                 Response::text("OK")
             }
             Request::Wait { seconds } => {
-                self.sleep(generation, seconds).await?;
+                self.sleep(generation, wait_time(seconds)).await?;
                 Response::text("OK")
             }
             Request::ClipboardRead => match &session.clipboard {
@@ -436,115 +432,7 @@ impl Agent {
                 },
                 None => Response::error("Clipboard redirection is off."),
             },
-            Request::RunPowershell { script, timeout_ms } => {
-                self.run_powershell(session, generation, layout, &script, timeout_ms)
-                    .await?
-            }
         })
-    }
-
-    /// Starts PowerShell through the Run dialog with the script on the clipboard and waits for
-    /// its output on the clipboard.
-    async fn run_powershell(
-        &self,
-        session: &Session,
-        generation: u64,
-        layout: Layout,
-        script: &str,
-        timeout_ms: u64,
-    ) -> Result<Response, Stop> {
-        let Some(clipboard) = session
-            .clipboard
-            .as_ref()
-            .filter(|clipboard| clipboard.is_ready())
-        else {
-            return Ok(Response::error(
-                "run_powershell needs clipboard redirection, which this server does not allow. Use the screen instead.",
-            ));
-        };
-        let id = powershell::new_id();
-        if let Err(error) = clipboard.write(powershell::wrap(script, &id)).await {
-            return Ok(Response::error(error.to_string()));
-        }
-        let mut changes = clipboard.subscribe_remote_changes();
-        changes.mark_unchanged();
-        {
-            let _busy = Busy::new(self);
-            self.send(session, generation, release_all()).await?;
-            let before = session.framebuffer.lock().frame();
-            let open_run = Combination::parse("super+r", layout).expect("a valid combination");
-            self.send(session, generation, open_run.tap_events())
-                .await?;
-            // Only type when something dialog-sized opened; otherwise the command could land in
-            // any window.
-            let deadline = Instant::now() + RUN_DIALOG_TIMEOUT;
-            let opened = loop {
-                self.check(generation)?;
-                if session
-                    .framebuffer
-                    .lock()
-                    .changed_since(before)
-                    .is_some_and(|rect| {
-                        rect.width >= RUN_DIALOG_MIN.0 && rect.height >= RUN_DIALOG_MIN.1
-                    })
-                {
-                    break true;
-                }
-                if Instant::now() >= deadline {
-                    break false;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            };
-            if !opened {
-                return Ok(Response::error(
-                    "The Run dialog (Win+R) did not open. It may be disabled on this computer, or the screen is locked. Use the screen instead.",
-                ));
-            }
-            session
-                .framebuffer
-                .wait_settled(
-                    Instant::now(),
-                    Duration::from_millis(200),
-                    Duration::from_secs(2),
-                )
-                .await;
-            self.type_text(session, generation, &powershell::bootstrap(&id))
-                .await?;
-            let enter = Combination::parse("Return", layout).expect("a valid key");
-            self.send(session, generation, enter.tap_events()).await?;
-        }
-
-        let timeout = Duration::from_millis(timeout_ms.clamp(1_000, 600_000));
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            self.check(generation)?;
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Ok(Response::error(format!(
-                    "No result from PowerShell after {} seconds. It may still be running, or the Run dialog did not take the command, or security software or a policy stopped it. Take a screenshot to check, and do not try again if it was stopped: use the screen instead.",
-                    timeout.as_secs()
-                )));
-            }
-            // Short slices, so that stopping the agent ends the wait at once.
-            let slice = (deadline - now).min(STOP_CHECK);
-            match tokio::time::timeout(slice, changes.changed()).await {
-                Err(_) => continue,
-                Ok(Err(_)) => return Err(Stop::Closed),
-                Ok(Ok(())) => {}
-            }
-            // Someone else may have copied something meanwhile; only our marked result counts.
-            if let Ok(text) = clipboard.read().await
-                && let Some((outcome, output)) = powershell::parse(&text, &id)
-            {
-                return Ok(match outcome {
-                    powershell::Outcome::Ok => Response::text(output),
-                    powershell::Outcome::Exit(code) => {
-                        Response::text(format!("Exit code {code}\n{output}"))
-                    }
-                    powershell::Outcome::Error => Response::error(output),
-                });
-            }
-        }
     }
 
     /// Types `text` one keystroke at a time.
@@ -616,28 +504,57 @@ impl Agent {
         modifiers: Modifiers,
         pressed: bool,
     ) -> Result<(), Stop> {
-        let mut keys = modifiers.press_order();
-        if !pressed {
-            keys.reverse();
-        }
-        let events = keys
-            .into_iter()
-            .flat_map(|key| key.events(pressed))
-            .collect::<Vec<_>>();
-        if events.is_empty() {
-            return Ok(());
-        }
-        self.send(session, generation, events).await
+        self.keys(session, generation, &modifiers.press_order(), pressed)
+            .await
     }
 
-    /// Sleeps `seconds`, stopping early when the user stops the agent.
-    async fn sleep(&self, generation: u64, seconds: f64) -> Result<(), Stop> {
-        let seconds = if seconds.is_finite() {
-            seconds.clamp(0.0, MAX_WAIT)
+    /// Presses `keys` one after the other, or releases them in reverse, with a pause between
+    /// them and whatever they are held for.
+    async fn keys(
+        &self,
+        session: &Session,
+        generation: u64,
+        keys: &[Scancode],
+        pressed: bool,
+    ) -> Result<(), Stop> {
+        if pressed {
+            for key in keys {
+                self.send(session, generation, key.events(true)).await?;
+                tokio::time::sleep(KEYSTROKE_GAP).await;
+            }
         } else {
-            0.0
-        };
-        let deadline = Instant::now() + Duration::from_secs_f64(seconds);
+            for key in keys.iter().rev() {
+                tokio::time::sleep(KEYSTROKE_GAP).await;
+                self.send(session, generation, key.events(false)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Keeps the pressed `key` down for `time`, repeating it like a keyboard does.
+    async fn hold(
+        &self,
+        session: &Session,
+        generation: u64,
+        key: Scancode,
+        time: Duration,
+    ) -> Result<(), Stop> {
+        if key.is_modifier() {
+            return self.sleep(generation, time).await;
+        }
+        let deadline = Instant::now() + time;
+        self.sleep(generation, time.min(REPEAT_DELAY)).await?;
+        while Instant::now() < deadline {
+            self.send(session, generation, key.events(true)).await?;
+            let left = deadline.saturating_duration_since(Instant::now());
+            tokio::time::sleep(left.min(REPEAT_INTERVAL)).await;
+        }
+        self.check(generation)
+    }
+
+    /// Sleeps for `time`, stopping early when the user stops the agent.
+    async fn sleep(&self, generation: u64, time: Duration) -> Result<(), Stop> {
+        let deadline = Instant::now() + time;
         while Instant::now() < deadline {
             self.check(generation)?;
             tokio::time::sleep(
@@ -743,7 +660,8 @@ impl Agent {
         format!(
             "Connection \"{}\" to {} as {user}: {:?}.\n\
              Remote desktop {}×{} pixels; screenshots are {}×{} and all coordinates refer to screenshot pixels.\n\
-             Agent control: {}. Clipboard: {clipboard}. Remote keyboard layout: {layout}.\n\
+             Agent control: {}. Clipboard: {clipboard}.\n\
+             Keyboard layout set for this connection: {layout}. If Windows uses another input language, `key` can press the wrong letter or symbol; `type` is not affected.\n\
              {folder}",
             profile.display_name(),
             profile.endpoint(),
@@ -783,6 +701,15 @@ fn lerp(from: u32, to: u32, step: u32, steps: u32) -> u16 {
     value.round() as u16
 }
 
+/// The time an agent asked to wait or hold a key for.
+fn wait_time(seconds: f64) -> Duration {
+    if seconds.is_finite() {
+        Duration::from_secs_f64(seconds.clamp(0.0, MAX_WAIT))
+    } else {
+        Duration::ZERO
+    }
+}
+
 fn parse_modifiers(text: Option<&str>) -> Result<Modifiers, Response> {
     match text {
         None => Ok(Modifiers::default()),
@@ -792,17 +719,7 @@ fn parse_modifiers(text: Option<&str>) -> Result<Modifiers, Response> {
 
 /// Releases every modifier, whoever pressed it; releasing a key that is up does nothing.
 fn release_all() -> Vec<FastPathInputEvent> {
-    const MODIFIERS: [Scancode; 8] = [
-        sc::SHIFT_LEFT,
-        sc::SHIFT_RIGHT,
-        sc::CONTROL_LEFT,
-        sc::CONTROL_RIGHT,
-        sc::ALT_LEFT,
-        sc::ALT_RIGHT,
-        sc::SUPER_LEFT,
-        sc::SUPER_RIGHT,
-    ];
-    MODIFIERS
+    sc::MODIFIERS
         .into_iter()
         .flat_map(|key| key.events(false))
         .collect()
@@ -882,6 +799,14 @@ mod tests {
         assert_eq!(lerp(0, 100, 0, 12), 0);
         assert_eq!(lerp(0, 100, 12, 12), 100);
         assert_eq!(lerp(100, 0, 6, 12), 50);
+    }
+
+    #[test]
+    fn waits_are_limited() {
+        assert_eq!(wait_time(1.5), Duration::from_millis(1500));
+        assert_eq!(wait_time(1e9), Duration::from_secs(300));
+        assert_eq!(wait_time(-1.0), Duration::ZERO);
+        assert_eq!(wait_time(f64::NAN), Duration::ZERO);
     }
 
     #[test]
