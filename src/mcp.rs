@@ -1,6 +1,8 @@
 //! The MCP server `rdpilot-mcp`: Claude's computer-use toolset, carried out on the remote
 //! desktop of a running rdpilot window.
 
+use std::sync::Arc;
+
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock};
@@ -142,6 +144,10 @@ pub struct Bridge {
     limits: ScreenshotLimits,
     /// Fixed endpoints instead of discovering running apps (for tests).
     endpoints: Option<Vec<Endpoint>>,
+    /// Lets one call through at a time, in the order they arrive, so that calls the agent sends
+    /// together still reach rdpilot in its order. The tokio lock queues fairly, and on the
+    /// single-threaded runtime of `rdpilot-mcp` each call takes its place before it awaits anything.
+    turn: Arc<tokio::sync::Mutex<()>>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -150,6 +156,7 @@ impl Bridge {
         Self {
             limits,
             endpoints: None,
+            turn: Arc::default(),
             tool_router: Self::tool_router(),
         }
     }
@@ -226,6 +233,7 @@ impl Bridge {
         session: Option<String>,
         request_body: Request,
     ) -> Result<CallToolResult, ErrorData> {
+        let _turn = self.turn.lock().await;
         let endpoint = match self.resolve(session.as_deref()).await {
             Ok(endpoint) => endpoint,
             Err(message) => return Ok(CallToolResult::error(vec![ContentBlock::text(message)])),

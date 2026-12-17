@@ -104,9 +104,16 @@ async fn setup() -> Fixture {
 
     let (client_io, server_io) = tokio::io::duplex(1 << 20);
     let bridge = Bridge::for_endpoint(ScreenshotLimits::default(), endpoint);
-    tokio::spawn(async move {
-        let running = bridge.serve(server_io).await.unwrap();
-        let _ = running.waiting().await;
+    // On a runtime of its own with one thread, like in `rdpilot-mcp`.
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let running = bridge.serve(server_io).await.unwrap();
+                let _ = running.waiting().await;
+            });
     });
     let client = ().serve(client_io).await.unwrap();
     Fixture {
@@ -530,4 +537,42 @@ async fn a_held_key_repeats_but_a_held_modifier_does_not() {
                 && presses(seen, ctrl) == 1
         })
         .await;
+}
+
+// One thread, so that the test's MCP client sends the calls in order: on several threads, tokio
+// runs the task it spawned last first.
+#[tokio::test]
+async fn calls_sent_together_arrive_in_order() {
+    let fixture = setup().await;
+    // Sent at once, as an agent does with several tool calls in one message: each call goes out
+    // when it is first polled, so poll them once in order before waiting for the answers.
+    let mut calls: Vec<_> = ["a", "s", "d", "f", "g", "h", "j", "k"]
+        .into_iter()
+        .map(|name| Box::pin(fixture.ok_text("key", json!({ "text": name }))))
+        .collect();
+    std::future::poll_fn(|context| {
+        for call in &mut calls {
+            assert!(call.as_mut().poll(context).is_pending());
+        }
+        std::task::Poll::Ready(())
+    })
+    .await;
+    for call in calls {
+        call.await;
+    }
+    let pressed = |seen: &[Input]| -> Vec<u8> {
+        key_and_button_order(seen)
+            .into_iter()
+            .filter_map(|(code, pressed)| pressed.then_some(code))
+            .collect()
+    };
+    let expected = [0x1E, 0x1F, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25];
+    let mut order = Vec::new();
+    fixture
+        .wait_for_input(|seen| {
+            order = pressed(seen);
+            order.len() >= expected.len()
+        })
+        .await;
+    assert_eq!(order, expected);
 }

@@ -25,6 +25,9 @@ const HOVER: Duration = Duration::from_millis(30);
 /// that arrive together: consoles and the Run dialog's autocompletion drop, repeat or reorder
 /// characters, and the second of two modifiers can come after the click it was meant for.
 const KEYSTROKE_GAP: Duration = Duration::from_millis(20);
+/// How long a click holds the button, and the pause between the clicks of a double-click. Windows
+/// ignores a right-click on the desktop when both arrive in one packet.
+const CLICK_HOLD: Duration = Duration::from_millis(50);
 /// A held key starts repeating after this long, as Windows' default settings have it.
 const REPEAT_DELAY: Duration = Duration::from_millis(500);
 /// Pause between the repeats of a held key.
@@ -251,14 +254,21 @@ impl Agent {
                     .await?;
                 self.move_to(session, generation, x, y).await?;
                 tokio::time::sleep(HOVER).await;
-                for _ in 0..count.clamp(1, 3) {
+                for click in 0..count.clamp(1, 3) {
+                    if click > 0 {
+                        tokio::time::sleep(CLICK_HOLD).await;
+                    }
                     self.send(
                         session,
                         generation,
-                        vec![
-                            input::mouse_button(button, true, x, y),
-                            input::mouse_button(button, false, x, y),
-                        ],
+                        vec![input::mouse_button(button, true, x, y)],
+                    )
+                    .await?;
+                    tokio::time::sleep(CLICK_HOLD).await;
+                    self.send(
+                        session,
+                        generation,
+                        vec![input::mouse_button(button, false, x, y)],
                     )
                     .await?;
                 }
