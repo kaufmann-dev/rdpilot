@@ -36,12 +36,15 @@ jobs:
     name: Linux
     # The oldest runner, so that the packages also work with older system libraries.
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
-    env:
-      # With full debug info every test program takes about 1 GB, which fills the runner's disk.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    # Without a cache, the tests alone take 30 minutes to build.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
+      - name: Make room for the build
+        # Every test program takes about 1 GB, which fills the disk next to these unused SDKs.
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/local/.ghcup /usr/share/dotnet
+          df -h /
       - name: Install software graphics and a virtual display
         run: |
           sudo apt-get update
