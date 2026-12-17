@@ -1,8 +1,8 @@
-# Agent tools: what is left to check before 0.3.2
+# Agent tools: what is left to check in 0.3.2
 
 The MCP tools were tested on 2026-12-17 against a Windows 11 machine (German UI, input language English (US)). The
 problems found are fixed in code, but without a connection: `cargo test` covers the fixes against IronRDP's server, which
-never turns down clipboard text and has no autocompletion. They need one check on Windows before the release.
+never turns down clipboard text and has no autocompletion. 0.3.2 contains them; they still need one check on Windows.
 
 ## Results
 
@@ -22,9 +22,8 @@ clipboard, which is how "ClickFix" malware works, so security software probably 
 
 ## Check on Windows
 
-Run `cargo run --release`, connect, and register `target/release/rdpilot-mcp` in the agent (build it with
-`cargo build --release`). Use only harmless windows such as Notepad or a console you opened. Compare text by copying it
-back (`ctrl+a`, `ctrl+c`, `clipboard_read`), not from screenshots.
+Install 0.3.2, connect, and restart the agent so that it uses the new `rdpilot-mcp`. Use only harmless windows such as
+Notepad or the Run dialog. Compare text by copying it back (`ctrl+a`, `ctrl+c`, `clipboard_read`), not from screenshots.
 
 1. **`type`**: type a line of about 150 characters with symbols and umlauts into Notepad, a console in Windows Terminal,
    and the Run dialog while its history has an entry that starts the same way. Copy each back and compare. If it is
@@ -40,6 +39,4 @@ back (`ctrl+a`, `ctrl+c`, `clipboard_read`), not from screenshots.
 7. **`right_click` on the desktop**: the first right-click after connecting showed no menu; after a left-click it
    worked. The cause is unknown. Try it right after connecting.
 
-## Release
-
-When the checks pass, release 0.3.2 as described in `AGENTS.md` and delete this file.
+Fix what fails in a following release. When everything passes, delete this file.
