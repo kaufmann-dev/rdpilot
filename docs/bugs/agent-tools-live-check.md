@@ -1,8 +1,8 @@
-# Agent tools: what is left to check in 0.3.2
+# Agent tools: what is left to check in 0.3.3
 
 The MCP tools were tested on 2026-12-17 against a Windows 11 machine (German UI, input language English (US)). The
 problems found are fixed in code, but without a connection: `cargo test` covers the fixes against IronRDP's server, which
-never turns down clipboard text and has no autocompletion. 0.3.2 contains them; they still need one check on Windows.
+never turns down clipboard text and has no autocompletion. 0.3.3 contains them; they still need one check on Windows.
 
 ## Results
 
@@ -22,7 +22,7 @@ clipboard, which is how "ClickFix" malware works, so security software probably 
 
 ## Check on Windows
 
-Install 0.3.2, connect, and restart the agent so that it uses the new `rdpilot-mcp`. Use only harmless windows such as
+Install 0.3.3, connect, and restart the agent so that it uses the new `rdpilot-mcp`. Use only harmless windows such as
 Notepad or the Run dialog. Compare text by copying it back (`ctrl+a`, `ctrl+c`, `clipboard_read`), not from screenshots.
 
 1. **`type`**: type a line of about 150 characters with symbols and umlauts into Notepad, a console in Windows Terminal,
