@@ -32,9 +32,10 @@ const OFFER_RETRIES: [Duration; 4] = [
     Duration::from_millis(500),
     Duration::from_secs(1),
 ];
-/// How long a paste keeps the Windows clipboard busy after it fetched the agent's text. Text
-/// offered meanwhile is accepted but lost: the paste after it gets the old text again.
-pub const PASTE_SETTLE: Duration = Duration::from_millis(500);
+/// How long after a paste Windows needs before it takes new text. Text offered sooner is accepted
+/// but lost, and the next paste gets the old text again. On Windows 11, half a second lost every
+/// other text and one second lost none.
+pub const PASTE_SETTLE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ClipboardError {
