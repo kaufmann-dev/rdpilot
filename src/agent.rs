@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 
-use crate::clipboard::ClipboardHub;
+use crate::clipboard::{ClipboardHub, PASTE_SETTLE};
 use crate::control::protocol::{Button, Point, Request, Response, ScrollDirection};
 use crate::input::{self, MouseButton, WHEEL_NOTCH};
 use crate::keymap::{Combination, Layout, Modifiers, Scancode, keystrokes, sc};
@@ -436,10 +436,17 @@ impl Agent {
                 None => Response::error("Clipboard redirection is off."),
             },
             Request::ClipboardWrite { text } => match &session.clipboard {
-                Some(clipboard) => match clipboard.write(text).await {
-                    Ok(()) => Response::text("OK"),
-                    Err(error) => Response::error(error.to_string()),
-                },
+                Some(clipboard) => {
+                    // A paste the last action started has to fetch the old text first.
+                    let last = *lock(&self.last_action);
+                    if let Some(at) = last {
+                        tokio::time::sleep(PASTE_SETTLE.saturating_sub(at.elapsed())).await;
+                    }
+                    match clipboard.write(text).await {
+                        Ok(()) => Response::text("OK"),
+                        Err(error) => Response::error(error.to_string()),
+                    }
+                }
                 None => Response::error("Clipboard redirection is off."),
             },
         })

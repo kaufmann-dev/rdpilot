@@ -32,6 +32,9 @@ const OFFER_RETRIES: [Duration; 4] = [
     Duration::from_millis(500),
     Duration::from_secs(1),
 ];
+/// How long a paste keeps the Windows clipboard busy after it fetched the agent's text. Text
+/// offered meanwhile is accepted but lost: the paste after it gets the old text again.
+pub const PASTE_SETTLE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ClipboardError {
@@ -82,6 +85,8 @@ struct State {
     offers: VecDeque<Offer>,
     /// When something was last copied on the remote computer.
     remote_changed: Option<Instant>,
+    /// When the remote last fetched the agent's text to paste it.
+    pasted: Option<Instant>,
 }
 
 /// Who sent a format list, so its answer reaches the sender.
@@ -138,6 +143,10 @@ impl ClipboardHub {
 
     /// Puts `text` on the remote clipboard once the remote accepts it.
     pub async fn write(&self, text: String) -> Result<(), ClipboardError> {
+        let pasted = self.lock().pasted;
+        if let Some(at) = pasted {
+            tokio::time::sleep(PASTE_SETTLE.saturating_sub(at.elapsed())).await;
+        }
         let mut retries = OFFER_RETRIES.iter();
         let previous = self.lock().agent_text.clone();
         loop {
@@ -401,7 +410,13 @@ impl CliprdrBackend for MuxBackend {
     }
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
-        let agent_text = self.hub.lock().agent_text.clone();
+        let agent_text = {
+            let mut state = self.hub.lock();
+            if state.agent_text.is_some() {
+                state.pasted = Some(Instant::now());
+            }
+            state.agent_text.clone()
+        };
         match agent_text {
             Some(text) => {
                 let response = if request.format == ClipboardFormatId::CF_UNICODETEXT {
@@ -620,6 +635,22 @@ mod tests {
             format: ClipboardFormatId::CF_UNICODETEXT,
         });
         assert_eq!(sent(&recorder), vec!["data hello"]);
+    }
+
+    #[tokio::test]
+    async fn new_text_waits_until_the_paste_is_done() {
+        let (hub, mut backend, recorder) = setup();
+        write(&hub, &mut backend, &recorder, "one", &[true])
+            .await
+            .unwrap();
+        backend.on_format_data_request(FormatDataRequest {
+            format: ClipboardFormatId::CF_UNICODETEXT,
+        });
+        let pasted = Instant::now();
+        write(&hub, &mut backend, &recorder, "two", &[true])
+            .await
+            .unwrap();
+        assert!(pasted.elapsed() >= PASTE_SETTLE, "{:?}", pasted.elapsed());
     }
 
     #[tokio::test]

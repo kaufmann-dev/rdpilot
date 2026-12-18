@@ -1,30 +1,31 @@
-# Agent tools: what is left to check
+# Agent tools: live check on Windows
 
-0.3.3 was tested on 2026-12-17 against a Windows 11 machine (German UI, input language German, connection keyboard
-German), only on the desktop and in the Run dialog.
+Tested on 2026-12-18 against a Windows 11 machine (German UI, input language German, connection keyboard German), only
+on the desktop and in the Run dialog, which was never run.
 
-## Results with 0.3.3
+## Results
 
-| Check                                          | Result                                                                           |
-| ---------------------------------------------- | -------------------------------------------------------------------------------- |
-| `type` 160 characters with umlauts, €, symbols | Passes in the Run dialog; copied back unchanged                                  |
-| `clipboard_read` right after `ctrl+c`          | Passes                                                                           |
-| `clipboard_write`, one call at a time          | Passes; every paste had the new text                                             |
-| `clipboard_write` and `ctrl+v` sent together   | Failed: pastes got the previous text, because parallel calls overtook each other |
-| `shift` and `ctrl` clicks                      | Pass                                                                             |
-| `hold_key Left` for 1 s                        | Passes: the cursor moved 15 places (1 press, then repeats)                       |
-| `ctrl+z` with matching layout                  | Passes                                                                           |
-| `right_click` on the desktop                   | Failed every time, also after a left-click; `shift+F10` opened the menu          |
+| Check                                               | Version | Result                                                               |
+| --------------------------------------------------- | ------- | -------------------------------------------------------------------- |
+| `type` 160 characters with umlauts, €, symbols      | 0.3.3   | Passes; copied back unchanged                                        |
+| `clipboard_read` right after `ctrl+c`               | 0.3.3   | Passes                                                               |
+| `hold_key Left` for 1 s                             | 0.3.3   | Passes: 1 press, a pause, then repeats (15 places)                   |
+| `ctrl+z` with matching layout                       | 0.3.3   | Passes                                                               |
+| `right_click` on the desktop right after connecting | 0.3.4   | Passes; failed in 0.3.3, which sent button down and up in one packet |
+| `double_click` on a word                            | 0.3.4   | Passes: the word is selected                                         |
+| `ctrl` and `shift` clicks on desktop icons          | 0.3.4   | Pass                                                                 |
+| Tool calls sent together                            | 0.3.4   | Keep their order                                                     |
+| `clipboard_write` right after a paste               | 0.3.4   | Fails: every other paste got the previous text; fixed after 0.3.4    |
 
-## Fixed after 0.3.3, not yet checked on Windows
+## Fixed after 0.3.4, not yet checked on Windows
 
-- **Parallel calls:** `rdpilot-mcp` handled each call in its own task, and each first looked up the window with a
-  round trip of its own, so a later call could reach rdpilot first. Calls now wait their turn in the order they arrive.
-  `calls_sent_together_arrive_in_order` in `tests/mcp.rs` fails without the fix. Check: send `clipboard_write` and
-  `ctrl+v` pairs for several texts in one message and compare the pasted text.
-- **Right-click:** a click sent the button's down and up in one packet. It now holds the button for 50 ms
-  (`CLICK_HOLD` in `src/agent.rs`). Check: right-click the empty desktop right after connecting; the menu must open.
+A paste makes Windows fetch the agent's text. For a moment afterwards the pasting program holds the clipboard open:
+Windows accepts a new format list meanwhile but keeps the old text, so the next paste gets it again. With half a second
+between a paste and the next `clipboard_write`, every paste was right. `clipboard_write` now waits until half a second
+after the last action and after the remote last fetched the text (`PASTE_SETTLE` in `src/clipboard.rs`).
 
-Not checked: typing in a console, and a `ctrl+shift` click (Windows may switch the input language on `ctrl+shift`).
+Check: in one message, send `clipboard_write` and `ctrl+v` for five different texts into the Run dialog, then
+`ctrl+a`, `ctrl+c` and `clipboard_read`. All five texts must appear in order.
 
-Fix what fails in a following release. When everything passes, delete this file.
+Not checked: typing into a console, and a `ctrl+shift` click (Windows may switch the input language on `ctrl+shift`).
+When the check passes, delete this file.
