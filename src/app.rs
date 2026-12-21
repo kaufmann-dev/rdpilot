@@ -310,7 +310,7 @@ impl App {
         let mut debouncer = ResizeDebouncer::default();
         debouncer.connected(layout);
         ctx.send_viewport_cmd(ViewportCommand::Title(format!(
-            "{} – rdpilot",
+            "RDPilot — {}",
             profile.display_name()
         )));
         self.active = Some(ActiveSession {
@@ -348,7 +348,7 @@ impl App {
         }
         let profile = active.session.profile.clone();
         self.close(active);
-        ctx.send_viewport_cmd(ViewportCommand::Title("rdpilot".into()));
+        ctx.send_viewport_cmd(ViewportCommand::Title("RDPilot".into()));
         Some(profile)
     }
 
@@ -425,25 +425,22 @@ impl App {
                         Icon::BrandMark,
                         theme::TEXT,
                     );
-                    ui.label(RichText::new("rdpilot").size(13.5).strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        if Button::new("New connection", Kind::Primary)
-                            .icon(Icon::Plus)
-                            .shortcut(&new_shortcut)
-                            .show(ui)
-                            .clicked()
-                        {
-                            self.editor = Some(Editor::new(Profile::default(), true));
-                        }
-                        if Button::new("Connect agent…", Kind::Secondary)
-                            .icon(Icon::Agent)
-                            .show(ui)
-                            .clicked()
-                        {
-                            self.show_agent_setup = true;
-                        }
-                    });
+                    if Button::new("New connection…", Kind::Secondary)
+                        .icon(Icon::Plus)
+                        .show(ui)
+                        .on_hover_text(format!("Add a remote computer ({new_shortcut})"))
+                        .clicked()
+                    {
+                        self.editor = Some(Editor::new(Profile::default(), true));
+                    }
+                    if Button::new("Connect agent…", Kind::Secondary)
+                        .icon(Icon::Agent)
+                        .show(ui)
+                        .on_hover_text("Let an AI agent use the remote desktop")
+                        .clicked()
+                    {
+                        self.show_agent_setup = true;
+                    }
                 });
             });
 
@@ -461,12 +458,12 @@ impl App {
                         match &self.control {
                             Ok(_) => ui::status_pill(ui, Severity::Success, "Agent ready")
                                 .on_hover_text(
-                                    "An AI agent can reach rdpilot once you connect it.",
+                                    "An AI agent can reach RDPilot once you connect it.",
                                 ),
                             Err(error) => ui::status_pill(
                                 ui,
                                 Severity::Error,
-                                &format!("The agent cannot reach rdpilot: {error}"),
+                                &format!("The agent cannot reach RDPilot: {error}"),
                             ),
                         };
                         if let Some(notice) = self.notice.clone() {
@@ -580,7 +577,7 @@ impl App {
                             .color(theme::MUTED),
                     );
                     ui.add_space(14.0);
-                    if Button::new("New connection", Kind::Primary)
+                    if Button::new("New connection…", Kind::Primary)
                         .icon(Icon::Plus)
                         .shortcut(new_shortcut)
                         .show(ui)
@@ -595,7 +592,7 @@ impl App {
                         ui,
                         Icon::Agent,
                         "Let an AI agent use the remote desktop",
-                        "Register rdpilot as an MCP server once",
+                        "Register RDPilot as an MCP server once",
                     )
                     .clicked()
                     {
@@ -668,7 +665,8 @@ impl App {
                 };
                 enter |= field(ui, "Password", &mut editor.password, hint, true);
                 ui.label("");
-                ui.checkbox(
+                ui::checkbox(
+                    ui,
                     &mut editor.profile.remember_password,
                     "Remember password in the system keychain",
                 );
@@ -732,9 +730,10 @@ impl App {
                     .labelled_by(keyboard.id);
                 ui.end_row();
                 ui.label("");
-                ui.checkbox(
+                ui::checkbox(
+                    ui,
                     &mut editor.profile.share_folder,
-                    format!("Share a folder with the remote computer ({})", drive::REMOTE_PATH),
+                    &format!("Share a folder as {}", drive::REMOTE_PATH),
                 );
                 ui.end_row();
                 let desktop_size =
@@ -846,7 +845,7 @@ impl App {
                 prompt.focused = true;
             }
             let enter = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
-            ui.checkbox(&mut prompt.remember, "Remember password");
+            ui::checkbox(ui, &mut prompt.remember, "Remember password");
             enter
         });
         match response.clicked {
@@ -938,7 +937,7 @@ impl App {
                 ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "Register rdpilot in your AI agent once, as a local (stdio) MCP server. While a connection is \
+                        "Register RDPilot in your AI agent once, as a local (stdio) MCP server. While a connection is \
                          open here, the agent can then see and control the remote desktop. Nothing is installed on \
                          the remote computer.",
                     )
@@ -949,12 +948,12 @@ impl App {
                 ui.add_space(theme::SPACING);
                 match &control {
                     Ok(_) => {
-                        ui::status_pill(ui, Severity::Success, "rdpilot is ready for the agent.")
+                        ui::status_pill(ui, Severity::Success, "RDPilot is ready for the agent.")
                     }
                     Err(error) => ui::status_pill(
                         ui,
                         Severity::Error,
-                        &format!("The agent cannot reach rdpilot: {error}"),
+                        &format!("The agent cannot reach RDPilot: {error}"),
                     ),
                 };
                 ui.add_space(theme::SPACING_LG);

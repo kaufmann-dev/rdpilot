@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Shadow, Stroke};
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Shadow, Stroke, TextStyle,
+};
 
 // Layered dark surfaces (flat, zero drop shadows).
 pub const CANVAS: Color32 = Color32::BLACK;
@@ -74,6 +76,17 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.all_styles_mut(|style| {
         style.animation_time = 0.0;
+        for (text_style, size) in [
+            (TextStyle::Heading, 15.5),
+            (TextStyle::Body, 12.5),
+            (TextStyle::Button, 12.5),
+            (TextStyle::Small, 11.0),
+            (TextStyle::Monospace, 11.5),
+        ] {
+            if let Some(font) = style.text_styles.get_mut(&text_style) {
+                font.size = size;
+            }
+        }
         style.spacing.item_spacing = egui::vec2(SPACING, SPACING);
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
         style.spacing.interact_size.y = 28.0;

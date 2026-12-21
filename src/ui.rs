@@ -47,15 +47,15 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Pencil => {
             painter.add(Shape::closed_line(
                 vec![
+                    p(0.64, 0.16),
+                    p(0.84, 0.36),
+                    p(0.36, 0.84),
                     p(0.16, 0.84),
-                    p(0.22, 0.62),
-                    p(0.64, 0.20),
-                    p(0.80, 0.36),
-                    p(0.38, 0.78),
+                    p(0.16, 0.64),
                 ],
                 stroke,
             ));
-            painter.line_segment([p(0.54, 0.30), p(0.70, 0.46)], stroke);
+            painter.line_segment([p(0.54, 0.26), p(0.74, 0.46)], Stroke::new(1.1, color));
         }
         Icon::Trash => {
             painter.line_segment([p(0.16, 0.28), p(0.84, 0.28)], stroke);
@@ -525,8 +525,10 @@ pub fn segmented_toggle<T: PartialEq + Copy>(
         .fill(theme::WELL)
         .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
         .corner_radius(theme::RADIUS)
-        .inner_margin(2.0)
+        .inner_margin(1.0)
         .show(ui, |ui| {
+            // Rows are at least as tall as a control, which would pad the segments.
+            ui.spacing_mut().interact_size.y = 24.0;
             let gap = 2.0;
             let count = choices.len().max(1) as f32;
             let width = ((ui.available_width() - gap * (count - 1.0)) / count).max(24.0);
@@ -659,6 +661,24 @@ pub fn status_pill(ui: &mut Ui, severity: Severity, text: &str) -> Response {
         fg,
     );
     response.on_hover_text(text)
+}
+
+/// A checkbox whose empty box stands out from the dialog behind it.
+pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.bg_fill = theme::WELL;
+        for state in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+        ] {
+            state.bg_stroke = Stroke::new(1.0, theme::BORDER_STRONG);
+            state.corner_radius = egui::CornerRadius::same(3);
+        }
+        ui.checkbox(checked, label)
+    })
+    .inner
 }
 
 /// A one-pixel separator line across the available width.

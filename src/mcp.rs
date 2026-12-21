@@ -16,11 +16,11 @@ use crate::control::request;
 use crate::screenshot::ScreenshotLimits;
 
 const NOT_RUNNING: &str =
-    "rdpilot is not running. Ask the user to start rdpilot and connect to the remote computer.";
+    "RDPilot is not running. Ask the user to start RDPilot and connect to the remote computer.";
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct SessionParams {
-    /// Name of the rdpilot connection; only needed when several are open.
+    /// Name of the RDPilot connection; only needed when several are open.
     #[serde(default)]
     pub session: Option<String>,
 }
@@ -29,7 +29,7 @@ pub struct SessionParams {
 pub struct ZoomParams {
     /// `[x0, y0, x1, y1]`: top-left and bottom-right corners in screenshot pixels.
     pub region: [i64; 4],
-    /// Name of the rdpilot connection; only needed when several are open.
+    /// Name of the RDPilot connection; only needed when several are open.
     #[serde(default)]
     pub session: Option<String>,
 }
@@ -43,7 +43,7 @@ pub struct ClickParams {
     /// combination such as `ctrl+shift`.
     #[serde(default)]
     pub text: Option<String>,
-    /// Name of the rdpilot connection; only needed when several are open.
+    /// Name of the RDPilot connection; only needed when several are open.
     #[serde(default)]
     pub session: Option<String>,
 }
@@ -57,7 +57,7 @@ pub struct DragParams {
     /// Modifier keys held during the drag.
     #[serde(default)]
     pub text: Option<String>,
-    /// Name of the rdpilot connection; only needed when several are open.
+    /// Name of the RDPilot connection; only needed when several are open.
     #[serde(default)]
     pub session: Option<String>,
 }
@@ -66,7 +66,7 @@ pub struct DragParams {
 pub struct MoveParams {
     /// `[x, y]` in screenshot pixels.
     pub coordinate: Point,
-    /// Name of the rdpilot connection; only needed when several are open.
+    /// Name of the RDPilot connection; only needed when several are open.
     #[serde(default)]
     pub session: Option<String>,
 }
@@ -83,7 +83,7 @@ pub struct ScrollParams {
     /// Modifier keys held while scrolling, such as `ctrl` to zoom.
     #[serde(default)]
     pub text: Option<String>,
-    /// Name of the rdpilot connection; only needed when several are open.
+    /// Name of the RDPilot connection; only needed when several are open.
     #[serde(default)]
     pub session: Option<String>,
 }
@@ -92,7 +92,7 @@ pub struct ScrollParams {
 pub struct TypeParams {
     /// The text to type. Works with any keyboard layout; `\n` presses Enter.
     pub text: String,
-    /// Name of the rdpilot connection; only needed when several are open.
+    /// Name of the RDPilot connection; only needed when several are open.
     #[serde(default)]
     pub session: Option<String>,
 }
@@ -104,7 +104,7 @@ pub struct KeyParams {
     /// How often to press it, 1 to 100 (default 1).
     #[serde(default)]
     pub repeat: Option<u32>,
-    /// Name of the rdpilot connection; only needed when several are open.
+    /// Name of the RDPilot connection; only needed when several are open.
     #[serde(default)]
     pub session: Option<String>,
 }
@@ -115,7 +115,7 @@ pub struct HoldKeyParams {
     pub text: String,
     /// Seconds to hold it, up to 300.
     pub duration: f64,
-    /// Name of the rdpilot connection; only needed when several are open.
+    /// Name of the RDPilot connection; only needed when several are open.
     #[serde(default)]
     pub session: Option<String>,
 }
@@ -124,7 +124,7 @@ pub struct HoldKeyParams {
 pub struct WaitParams {
     /// Seconds to wait, up to 300.
     pub duration: f64,
-    /// Name of the rdpilot connection; only needed when several are open.
+    /// Name of the RDPilot connection; only needed when several are open.
     #[serde(default)]
     pub session: Option<String>,
 }
@@ -133,7 +133,7 @@ pub struct WaitParams {
 pub struct ClipboardWriteParams {
     /// Text to put on the remote clipboard.
     pub text: String,
-    /// Name of the rdpilot connection; only needed when several are open.
+    /// Name of the RDPilot connection; only needed when several are open.
     #[serde(default)]
     pub session: Option<String>,
 }
@@ -220,7 +220,7 @@ impl Bridge {
                 match connected.as_slice() {
                     [(endpoint, _)] => Ok(endpoint.clone()),
                     _ => Err(format!(
-                        "Several rdpilot connections are open: {}. Pass the `session` parameter.",
+                        "Several RDPilot connections are open: {}. Pass the `session` parameter.",
                         names()
                     )),
                 }
@@ -250,10 +250,10 @@ impl Bridge {
                 CallToolResult::error(vec![ContentBlock::text(message)])
             }
             Ok(Response::Hello { .. }) => {
-                CallToolResult::error(vec![ContentBlock::text("unexpected answer from rdpilot")])
+                CallToolResult::error(vec![ContentBlock::text("unexpected answer from RDPilot")])
             }
             Err(error) => CallToolResult::error(vec![ContentBlock::text(format!(
-                "Could not reach rdpilot: {error}"
+                "Could not reach RDPilot: {error}"
             ))]),
         })
     }
@@ -478,7 +478,7 @@ impl Bridge {
     }
 
     #[tool(
-        description = "Describe the open rdpilot connection: remote computer, screen and screenshot size, keyboard layout, clipboard, and whether the user paused the agent."
+        description = "Describe the open RDPilot connection: remote computer, screen and screenshot size, keyboard layout, clipboard, and whether the user paused the agent."
     )]
     async fn status(
         &self,
@@ -519,7 +519,7 @@ impl Bridge {
 #[tool_handler(
     router = self.tool_router,
     name = "rdpilot",
-    instructions = "This is your computer-use toolset. It operates a remote Windows desktop through the user's rdpilot RDP connection. Coordinates are pixels of the latest full screenshot, also after zoom. Screenshots wait until the screen has settled, so take one to see the result of your actions. End each group of actions with a screenshot. The user can watch and pause you at any time."
+    instructions = "This is your computer-use toolset. It operates a remote Windows desktop through the user's RDPilot RDP connection. Coordinates are pixels of the latest full screenshot, also after zoom. Screenshots wait until the screen has settled, so take one to see the result of your actions. End each group of actions with a screenshot. The user can watch and pause you at any time."
 )]
 impl ServerHandler for Bridge {}
 

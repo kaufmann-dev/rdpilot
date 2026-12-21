@@ -49,7 +49,7 @@ If you used a browser and see the warning:
 
 ## Connect
 
-Choose **New connection** and enter the server (`pc.example.com` or `pc:3389`), domain, user name and password.
+Choose **New connection…** and enter the server (`pc.example.com` or `pc:3389`), domain, user name and password.
 
 | Setting        | Meaning                                                                                                               |
 | -------------- | --------------------------------------------------------------------------------------------------------------------- |

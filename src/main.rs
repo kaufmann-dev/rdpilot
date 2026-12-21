@@ -15,12 +15,12 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("rdpilot could not start: {error}");
+            eprintln!("RDPilot could not start: {error}");
             rfd::MessageDialog::new()
                 .set_level(rfd::MessageLevel::Error)
-                .set_title("rdpilot could not start")
+                .set_title("RDPilot could not start")
                 .set_description(format!(
-                    "{error}\n\nrdpilot needs a graphics driver with Vulkan, Metal, DirectX 12 or OpenGL ES 3."
+                    "{error}\n\nRDPilot needs a graphics driver with Vulkan, Metal, DirectX 12 or OpenGL ES 3."
                 ))
                 .show();
             std::process::ExitCode::FAILURE
@@ -40,7 +40,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .expect("the bundled icon is a valid PNG");
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("rdpilot")
+            .with_title("RDPilot")
             .with_app_id("rdpilot")
             .with_icon(icon)
             .with_inner_size([1280.0, 800.0])

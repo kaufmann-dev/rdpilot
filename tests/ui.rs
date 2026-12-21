@@ -181,7 +181,7 @@ fn start_screen_offers_a_new_connection() {
     harness.get_by_label("No connections yet");
     picture(&mut harness, "empty.png");
     harness
-        .get_all_by_label("New connection")
+        .get_all_by_label("New connection…")
         .next()
         .unwrap()
         .click();
@@ -210,7 +210,7 @@ fn escape_closes_the_editor() {
     let (_runtime, mut harness) = start_app(1.0, Store::at(settings.path()));
     harness.run();
     harness
-        .get_all_by_label("New connection")
+        .get_all_by_label("New connection…")
         .next()
         .unwrap()
         .click();
@@ -365,7 +365,7 @@ fn agent_setup_shows_how_to_register_the_mcp_server() {
     harness.run();
     harness.get_by_label("Connect agent…").click();
     harness.run();
-    harness.get_by_label("rdpilot is ready for the agent.");
+    harness.get_by_label("RDPilot is ready for the agent.");
     harness.get_by_label("Server command");
     harness.get_by_label_contains("\"mcpServers\"");
     // Both the server command and the JSON configuration point to it.

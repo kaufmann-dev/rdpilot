@@ -8,4 +8,5 @@ Icon=rdpilot
 Categories=Network;RemoteAccess;
 Keywords=RDP;Remote Desktop;Windows;MCP;
 Terminal=false
+StartupNotify=true
 StartupWMClass=rdpilot
