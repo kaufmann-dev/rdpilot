@@ -51,8 +51,8 @@ impl Endpoint {
 fn directory() -> io::Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 
-    let directory = match std::env::var_os("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()) {
-        Some(runtime) => PathBuf::from(runtime).join("rdpilot"),
+    let directory = match runtime_directory() {
+        Some(runtime) => runtime.join("rdpilot"),
         None => {
             let user = std::env::var("USER").unwrap_or_else(|_| "user".to_owned());
             std::env::temp_dir().join(format!("rdpilot-{user}"))
@@ -71,6 +71,21 @@ fn directory() -> io::Result<PathBuf> {
         ));
     }
     Ok(directory)
+}
+
+/// The user's runtime folder. Many AI agents start MCP servers without `XDG_RUNTIME_DIR`, so
+/// without it the folder is looked up where systemd puts it, to find the same one as the app.
+#[cfg(unix)]
+fn runtime_directory() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let user = std::fs::metadata("/proc/self").ok()?.uid();
+            Some(PathBuf::from(format!("/run/user/{user}"))).filter(|dir| dir.is_dir())
+        })
 }
 
 #[cfg(windows)]
