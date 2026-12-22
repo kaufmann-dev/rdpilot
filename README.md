@@ -118,7 +118,6 @@ cargo test --locked
 The tests start a local RDP server and need a graphics driver; a software one such as Mesa's Lavapipe is enough. Set
 `RDPILOT_LOG=debug` for detailed logs.
 
-To release, set the version in `Cargo.toml`, commit, and push a matching tag such as `v0.1.0`. The workflow then builds
-and publishes all installers.
+To release, follow the steps in [AGENTS.md](AGENTS.md#releases). The workflow then builds and publishes all installers.
 
 [appimage]: https://github.com/kaufmann-dev/rdpilot/releases/latest/download/rdpilot-linux-x86_64.AppImage
