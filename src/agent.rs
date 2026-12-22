@@ -61,6 +61,8 @@ const PAUSED: &str =
 pub struct Agent {
     enabled: AtomicBool,
     busy: AtomicBool,
+    /// `left_mouse_down` holds the left button until `left_mouse_up`.
+    holding: AtomicBool,
     /// Changes whenever the user stops the agent, so running actions notice.
     generation: AtomicU64,
     last_action: Mutex<Option<Instant>>,
@@ -74,6 +76,7 @@ impl Default for Agent {
         Self {
             enabled: AtomicBool::new(true),
             busy: AtomicBool::new(false),
+            holding: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             last_action: Mutex::new(None),
             session: Mutex::new(None),
@@ -143,6 +146,12 @@ impl Agent {
             self.generation.fetch_add(1, Ordering::SeqCst);
             // The "agent is in control" frame goes away at once.
             *lock(&self.last_action) = None;
+            if self.holding.swap(false, Ordering::SeqCst)
+                && let Some(session) = self.session()
+            {
+                let (x, y) = session.state().pointer_position.unwrap_or_default();
+                session.try_send(vec![input::mouse_button(MouseButton::Left, false, x, y)]);
+            }
         }
         self.enabled.store(enabled, Ordering::SeqCst);
         self.repaint();
@@ -265,12 +274,11 @@ impl Agent {
                     )
                     .await?;
                     tokio::time::sleep(CLICK_HOLD).await;
-                    self.send(
-                        session,
-                        generation,
-                        vec![input::mouse_button(button, false, x, y)],
-                    )
-                    .await?;
+                    // Also when the user stopped the agent meanwhile: the button must not stay down.
+                    let release = vec![input::mouse_button(button, false, x, y)];
+                    if !session.send(release).await {
+                        return Err(Stop::Closed);
+                    }
                 }
                 self.press_modifiers(session, generation, modifiers, false)
                     .await?;
@@ -337,12 +345,19 @@ impl Agent {
             Request::LeftButton { pressed } => {
                 let (x, y) = session.state().pointer_position.unwrap_or_default();
                 let _busy = Busy::new(self);
+                if pressed {
+                    // Before the press, so that stopping the agent right after it releases it too.
+                    self.holding.store(true, Ordering::SeqCst);
+                }
                 self.send(
                     session,
                     generation,
                     vec![input::mouse_button(MouseButton::Left, pressed, x, y)],
                 )
                 .await?;
+                if !pressed {
+                    self.holding.store(false, Ordering::SeqCst);
+                }
                 Response::text("OK")
             }
             Request::CursorPosition { limits } => {

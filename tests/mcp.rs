@@ -576,3 +576,38 @@ async fn calls_sent_together_arrive_in_order() {
         .await;
     assert_eq!(order, expected);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_the_agent_releases_the_mouse_button() {
+    let fixture = setup().await;
+    let button = |seen: &[Input]| -> Vec<bool> {
+        key_and_button_order(seen)
+            .into_iter()
+            .filter_map(|(code, pressed)| (code == 0).then_some(pressed))
+            .collect()
+    };
+
+    // Stopped while a click holds the button.
+    let (tap, inputs) = std::sync::mpsc::channel::<Input>();
+    fixture.server.input_tap.lock().unwrap().replace(tap);
+    let agent = Arc::clone(&fixture.agent);
+    let stopper = std::thread::spawn(move || {
+        inputs.recv_timeout(Duration::from_secs(10)).unwrap();
+        agent.set_enabled(false);
+    });
+    fixture
+        .call("left_click", json!({ "coordinate": [10, 20] }))
+        .await;
+    stopper.join().unwrap();
+    fixture
+        .wait_for_input(|seen| button(seen) == [true, false])
+        .await;
+
+    // Stopped between left_mouse_down and left_mouse_up.
+    fixture.agent.set_enabled(true);
+    fixture.ok_text("left_mouse_down", json!({})).await;
+    fixture.agent.set_enabled(false);
+    fixture
+        .wait_for_input(|seen| button(seen) == [true, false])
+        .await;
+}
