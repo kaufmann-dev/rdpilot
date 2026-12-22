@@ -483,7 +483,7 @@ fn handle_output(
                     fingerprint,
                     pinned: pinned.map(str::to_owned),
                 },
-                None => Status::Failed(describe_failure(&error.to_string())),
+                None => Status::Failed(describe_failure(&error.report().to_string())),
             };
             return true;
         }
@@ -501,7 +501,7 @@ fn handle_output(
                             GracefulDisconnectReason::Other(reason) => Some(reason),
                         })
                     }
-                    Err(error) => Status::Failed(describe_failure(&error.to_string())),
+                    Err(error) => Status::Failed(describe_failure(&error.report().to_string())),
                 };
             }
             return true;
@@ -520,21 +520,43 @@ fn set_pointer(state: &Mutex<SessionState>, pointer: Pointer) {
 /// Turns IronRDP errors into something a user can act on.
 fn describe_failure(error: &str) -> String {
     let lower = error.to_ascii_lowercase();
-    let hint = if lower.contains("credssp") || lower.contains("nla") || lower.contains("hybrid") {
-        Some("If the server does not use Network Level Authentication, choose security \"TLS\".")
-    } else if lower.contains("connection refused")
-        || lower.contains("timed out")
-        || lower.contains("dns")
-    {
-        Some("Check the server address and that the computer is reachable.")
+    let hint = if lower.contains("requires enhanced rdp security with credssp") {
+        Some("The server uses Network Level Authentication: choose security \"NLA\".")
     } else if lower.contains("logon") || lower.contains("password") || lower.contains("credential")
     {
         Some("Check user name, domain and password.")
+    } else if lower.contains("credssp") {
+        Some("If the server does not use Network Level Authentication, choose security \"TLS\".")
+    } else if lower.contains("tcp connect") {
+        Some("Check the server address and that the computer is reachable.")
     } else {
         None
     };
     match hint {
         Some(hint) => format!("{error}\n\n{hint}"),
         None => error.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failures_say_what_to_do() {
+        let hint = |error: &str| {
+            describe_failure(error)
+                .split_once("\n\n")
+                .unwrap()
+                .1
+                .to_owned()
+        };
+        assert!(hint("[TCP connect] custom error, caused by: refused").contains("reachable"));
+        assert!(
+            hint("[negotiation failure] server requires Enhanced RDP Security with CredSSP")
+                .contains("\"NLA\"")
+        );
+        assert!(hint("[CredSSP] CredSSP, caused by: LogonDenied: ").contains("password"));
+        assert!(hint("[CredSSP] CredSSP, caused by: InvalidToken: ").contains("\"TLS\""));
     }
 }

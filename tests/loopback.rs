@@ -282,3 +282,19 @@ async fn shared_folder_is_offered_without_breaking_the_connection() {
     })
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreachable_server_is_explained() {
+    let mut server = start_server();
+    // A port that was free a moment ago, so nothing listens there.
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.port = free.local_addr().unwrap().port();
+    drop(free);
+    let session = connect(&server, None);
+    wait_for("the failure", || session.status().is_finished()).await;
+    let Status::Failed(message) = session.status() else {
+        panic!("{:?}", session.status());
+    };
+    assert!(message.contains("os error"), "names no cause: {message}");
+    assert!(message.contains("reachable"), "gives no hint: {message}");
+}
