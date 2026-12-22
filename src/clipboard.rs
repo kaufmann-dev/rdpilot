@@ -36,6 +36,9 @@ const OFFER_RETRIES: [Duration; 4] = [
 /// but lost, and the next paste gets the old text again. On Windows 11, half a second lost every
 /// other text and one second lost none.
 pub const PASTE_SETTLE: Duration = Duration::from_secs(1);
+/// Whether the native backend passes text on without converting line breaks. Windows ends lines
+/// with CR LF and Linux with LF; the backends for Windows and macOS deliver the right ones.
+const NATIVE_KEEPS_LINE_BREAKS: bool = cfg!(target_os = "linux");
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ClipboardError {
@@ -78,8 +81,11 @@ struct State {
     remote_formats: Vec<ClipboardFormatId>,
     /// While set, the agent owns the clipboard and answers the remote with this text.
     agent_text: Option<String>,
-    /// The native backend asked for remote data and waits for the answer.
-    native_waiting: bool,
+    /// The format of the remote data the native backend asked for and waits for.
+    native_waiting: Option<ClipboardFormatId>,
+    /// Formats the remote asked the native backend for, oldest first; it answers in order.
+    /// Only kept when [`NATIVE_KEEPS_LINE_BREAKS`].
+    native_requests: VecDeque<ClipboardFormatId>,
     /// The agent asked for remote text.
     agent_waiting: Option<oneshot::Sender<Result<String, ClipboardError>>>,
     /// Format lists sent and not answered yet, oldest first; the remote answers them in order.
@@ -214,7 +220,7 @@ impl ClipboardHub {
                     return Err(ClipboardError::NoText);
                 }
                 // Only one request may be outstanding, because answers do not say what they answer.
-                if !state.native_waiting && state.agent_waiting.is_none() {
+                if state.native_waiting.is_none() && state.agent_waiting.is_none() {
                     let (sender, receiver) = oneshot::channel();
                     state.agent_waiting = Some(sender);
                     break receiver;
@@ -267,6 +273,30 @@ fn text_formats() -> Vec<ClipboardFormat> {
     vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]
 }
 
+/// `text` with the line breaks Linux and macOS use.
+fn with_lf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// `text` with the line breaks Windows uses.
+fn with_crlf(text: &str) -> String {
+    with_lf(text).replace('\n', "\r\n")
+}
+
+/// Applies `convert` to the text in `response`; a refusal stays as it is.
+fn convert_text<'a>(
+    response: FormatDataResponse<'a>,
+    convert: fn(&str) -> String,
+) -> FormatDataResponse<'a> {
+    if response.is_error() {
+        return response;
+    }
+    match response.to_unicode_string() {
+        Ok(text) => FormatDataResponse::new_unicode_string(&convert(&text)),
+        Err(_) => response,
+    }
+}
+
 /// Clears the agent's outstanding request when dropped.
 struct AgentWaiting<'a>(&'a ClipboardHub);
 
@@ -285,13 +315,26 @@ pub struct NativeProxy {
 impl ClipboardMessageProxy for NativeProxy {
     fn send_clipboard_message(&self, message: ClipboardMessage) {
         let mut state = self.hub.lock();
+        let message = match message {
+            ClipboardMessage::SendFormatData(response) => {
+                let format = state.native_requests.pop_front();
+                ClipboardMessage::SendFormatData(
+                    if format == Some(ClipboardFormatId::CF_UNICODETEXT) {
+                        convert_text(response, with_crlf)
+                    } else {
+                        response
+                    },
+                )
+            }
+            other => other,
+        };
         match &message {
             // The local clipboard changed: it owns the clipboard again.
             ClipboardMessage::SendInitiateCopy(_) => {
                 state.agent_text = None;
                 state.offers.push_back(Offer::Native);
             }
-            ClipboardMessage::SendInitiatePaste(_) => state.native_waiting = true,
+            ClipboardMessage::SendInitiatePaste(format) => state.native_waiting = Some(*format),
             _ => {}
         }
         // Sent under the lock, so the offer queue has the order of the lists on the wire.
@@ -347,7 +390,7 @@ impl CliprdrBackend for MuxBackend {
             // After a reconnect the channel starts over: nothing is waiting for an answer.
             let mut state = self.hub.lock();
             state.ready = true;
-            state.native_waiting = false;
+            state.native_waiting = None;
             state.agent_waiting = None;
             state.remote_formats.clear();
         }
@@ -421,7 +464,7 @@ impl CliprdrBackend for MuxBackend {
         match agent_text {
             Some(text) => {
                 let response = if request.format == ClipboardFormatId::CF_UNICODETEXT {
-                    FormatDataResponse::new_unicode_string(&text)
+                    FormatDataResponse::new_unicode_string(&with_crlf(&text))
                 } else {
                     FormatDataResponse::new_error()
                 };
@@ -429,19 +472,21 @@ impl CliprdrBackend for MuxBackend {
                     .sink
                     .send(ClipboardMessage::SendFormatData(response.into_owned()));
             }
-            None => self.native.on_format_data_request(request),
+            None => {
+                if NATIVE_KEEPS_LINE_BREAKS && !self.stub {
+                    self.hub.lock().native_requests.push_back(request.format);
+                }
+                self.native.on_format_data_request(request);
+            }
         }
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
-        let waiting = {
+        let (waiting, native_format) = {
             let mut state = self.hub.lock();
             match state.agent_waiting.take() {
-                Some(sender) => Some(sender),
-                None => {
-                    state.native_waiting = false;
-                    None
-                }
+                Some(sender) => (Some(sender), None),
+                None => (None, state.native_waiting.take()),
             }
         };
         match waiting {
@@ -455,7 +500,16 @@ impl CliprdrBackend for MuxBackend {
                 };
                 let _ = sender.send(result);
             }
-            None => self.native.on_format_data_response(response),
+            None => {
+                let response = if NATIVE_KEEPS_LINE_BREAKS
+                    && native_format == Some(ClipboardFormatId::CF_UNICODETEXT)
+                {
+                    convert_text(response, with_lf)
+                } else {
+                    response
+                };
+                self.native.on_format_data_response(response);
+            }
         }
     }
 
@@ -636,6 +690,81 @@ mod tests {
             format: ClipboardFormatId::CF_UNICODETEXT,
         });
         assert_eq!(sent(&recorder), vec!["data hello"]);
+    }
+
+    #[tokio::test]
+    async fn agent_text_gets_windows_line_breaks() {
+        let (hub, mut backend, recorder) = setup();
+        write(&hub, &mut backend, &recorder, "a\nb\r\nc", &[true])
+            .await
+            .unwrap();
+        backend.on_format_data_request(FormatDataRequest {
+            format: ClipboardFormatId::CF_UNICODETEXT,
+        });
+        assert_eq!(sent(&recorder), vec!["data a\r\nb\r\nc"]);
+    }
+
+    /// Keeps the text the remote sent.
+    #[cfg(target_os = "linux")]
+    #[derive(Debug, Default)]
+    struct NativeRecorder(Arc<Mutex<Vec<Vec<u8>>>>);
+
+    #[cfg(target_os = "linux")]
+    impl_as_any!(NativeRecorder);
+
+    #[cfg(target_os = "linux")]
+    impl CliprdrBackend for NativeRecorder {
+        fn temporary_directory(&self) -> &str {
+            ""
+        }
+        fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+            ClipboardGeneralCapabilityFlags::empty()
+        }
+        fn on_ready(&mut self) {}
+        fn on_request_format_list(&mut self) {}
+        fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
+        fn on_remote_copy(&mut self, _: &[ClipboardFormat]) {}
+        fn on_format_data_request(&mut self, _: FormatDataRequest) {}
+        fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+            self.0.lock().unwrap().push(response.data().to_vec());
+        }
+        fn on_file_contents_request(&mut self, _: FileContentsRequest) {}
+        fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
+        fn on_lock(&mut self, _: LockDataId) {}
+        fn on_unlock(&mut self, _: LockDataId) {}
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_system_clipboard_exchanges_text_with_converted_line_breaks() {
+        let recorder = Recorder::default();
+        let hub = ClipboardHub::new(recorder.clone());
+        let received = Arc::<Mutex<Vec<Vec<u8>>>>::default();
+        let native = Box::new(NativeRecorder(Arc::clone(&received)));
+        let mut backend = MuxBackend::new(Arc::clone(&hub), native, false);
+        let proxy = hub.native_proxy();
+        let text = |text: &str| FormatDataResponse::new_unicode_string(text).into_owned();
+        backend.on_ready();
+
+        // From Linux to Windows. The bytes of an image are not text and stay as they are, also
+        // when both were asked for before the first answer.
+        for format in [ClipboardFormatId::CF_DIB, ClipboardFormatId::CF_UNICODETEXT] {
+            backend.on_format_data_request(FormatDataRequest { format });
+        }
+        for _ in 0..2 {
+            proxy.send_clipboard_message(ClipboardMessage::SendFormatData(text("a\nb")));
+        }
+        assert_eq!(sent(&recorder), vec!["data a\nb", "data a\r\nb"]);
+
+        // From Windows to Linux.
+        for format in [ClipboardFormatId::CF_DIB, ClipboardFormatId::CF_UNICODETEXT] {
+            proxy.send_clipboard_message(ClipboardMessage::SendInitiatePaste(format));
+            backend.on_format_data_response(text("a\r\nb"));
+        }
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![text("a\r\nb").data().to_vec(), text("a\nb").data().to_vec()]
+        );
     }
 
     #[tokio::test]
