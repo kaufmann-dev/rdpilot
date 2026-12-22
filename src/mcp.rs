@@ -10,6 +10,7 @@ use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+use crate::agent::NOT_CONNECTED;
 use crate::control::endpoint::{self, Endpoint};
 use crate::control::protocol::{Button, Point, Request, Response, ScrollDirection};
 use crate::control::request;
@@ -161,10 +162,10 @@ impl Bridge {
         }
     }
 
-    /// A bridge that talks to one known endpoint.
-    pub fn for_endpoint(limits: ScreenshotLimits, endpoint: Endpoint) -> Self {
+    /// A bridge that talks to known endpoints.
+    pub fn for_endpoints(limits: ScreenshotLimits, endpoints: Vec<Endpoint>) -> Self {
         Self {
-            endpoints: Some(vec![endpoint]),
+            endpoints: Some(endpoints),
             ..Self::new(limits)
         }
     }
@@ -204,12 +205,12 @@ impl Bridge {
                         .is_some_and(|name| name.eq_ignore_ascii_case(wanted.trim()))
                 })
                 .map(|(endpoint, _)| endpoint.clone())
-                .ok_or_else(|| match running.is_empty() {
-                    true => NOT_RUNNING.to_owned(),
-                    false => format!(
-                        "No open connection is called \"{wanted}\". Open ones: {}.",
-                        names()
-                    ),
+                .ok_or_else(|| match (running.is_empty(), names()) {
+                    (true, _) => NOT_RUNNING.to_owned(),
+                    (false, names) if names.is_empty() => NOT_CONNECTED.to_owned(),
+                    (false, names) => {
+                        format!("No open connection is called \"{wanted}\". Open ones: {names}.")
+                    }
                 });
         }
         match running.len() {
@@ -218,6 +219,8 @@ impl Bridge {
             _ => {
                 let connected: Vec<_> = running.iter().filter(|(_, name)| name.is_some()).collect();
                 match connected.as_slice() {
+                    // None is connected, which any of them explains.
+                    [] => Ok(running[0].0.clone()),
                     [(endpoint, _)] => Ok(endpoint.clone()),
                     _ => Err(format!(
                         "Several RDPilot connections are open: {}. Pass the `session` parameter.",

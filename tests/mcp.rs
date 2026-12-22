@@ -103,7 +103,7 @@ async fn setup() -> Fixture {
     .unwrap();
 
     let (client_io, server_io) = tokio::io::duplex(1 << 20);
-    let bridge = Bridge::for_endpoint(ScreenshotLimits::default(), endpoint);
+    let bridge = Bridge::for_endpoints(ScreenshotLimits::default(), vec![endpoint]);
     // On a runtime of its own with one thread, like in `rdpilot-mcp`.
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
@@ -426,7 +426,10 @@ async fn paused_agent_is_refused() {
 async fn without_a_running_app_the_agent_is_told_what_to_do() {
     let folder = tempfile::tempdir().unwrap();
     let (client_io, server_io) = tokio::io::duplex(1 << 16);
-    let bridge = Bridge::for_endpoint(ScreenshotLimits::default(), test_endpoint(folder.path()));
+    let bridge = Bridge::for_endpoints(
+        ScreenshotLimits::default(),
+        vec![test_endpoint(folder.path())],
+    );
     tokio::spawn(async move {
         let running = bridge.serve(server_io).await.unwrap();
         let _ = running.waiting().await;
@@ -610,4 +613,44 @@ async fn stopping_the_agent_releases_the_mouse_button() {
     fixture
         .wait_for_input(|seen| button(seen) == [true, false])
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn several_windows_without_a_connection_ask_for_one() {
+    let folders = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let endpoints = folders
+        .iter()
+        .map(|folder| {
+            control::serve_at(
+                &tokio::runtime::Handle::current(),
+                Agent::new(),
+                test_endpoint(folder.path()),
+            )
+            .unwrap()
+        })
+        .collect();
+    let (client_io, server_io) = tokio::io::duplex(1 << 16);
+    let bridge = Bridge::for_endpoints(ScreenshotLimits::default(), endpoints);
+    tokio::spawn(async move {
+        let running = bridge.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.unwrap();
+    for arguments in [json!({}), json!({ "session": "Work PC" })] {
+        let result = client
+            .call_tool(
+                CallToolRequestParams::new("screenshot")
+                    .with_arguments(arguments.as_object().unwrap().clone()),
+            )
+            .await
+            .unwrap();
+        let result = serde_json::to_value(result).unwrap();
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("not connected"),
+            "{result}"
+        );
+    }
 }

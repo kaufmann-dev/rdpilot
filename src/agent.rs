@@ -57,6 +57,9 @@ impl Stop {
 const PAUSED: &str =
     "The user paused the agent in RDPilot. Ask the user to switch the agent back on.";
 
+pub const NOT_CONNECTED: &str =
+    "RDPilot is running but not connected to a remote desktop. Ask the user to connect.";
+
 /// The agent's side of the app, shared by the UI and the control socket.
 pub struct Agent {
     enabled: AtomicBool,
@@ -192,9 +195,7 @@ impl Agent {
         }
         let _turn = self.queue.lock().await;
         let Some(session) = self.session() else {
-            return Response::error(
-                "RDPilot is running but not connected to a remote desktop. Ask the user to connect.",
-            );
+            return Response::error(NOT_CONNECTED);
         };
         if let Request::Status { limits } = &request {
             return Response::text(self.status(&session, limits));
