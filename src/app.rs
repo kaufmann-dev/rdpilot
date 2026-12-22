@@ -1029,6 +1029,11 @@ impl App {
                 let fixed = active.session.profile.fixed_size;
                 let wanted = wanted_layout(&active.session.profile, area.size() * ppp, ppp);
                 if status.is_connected() {
+                    let restored = active.session.state().restored_size.take();
+                    if restored.is_some_and(|size| size != (wanted.width, wanted.height)) {
+                        // Send the window's size again.
+                        active.debouncer = ResizeDebouncer::default();
+                    }
                     if let Some(layout) = active.debouncer.update(wanted, Instant::now()) {
                         active.session.resize(layout);
                     }

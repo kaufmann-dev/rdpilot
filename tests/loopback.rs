@@ -298,3 +298,41 @@ async fn an_unreachable_server_is_explained() {
     assert!(message.contains("os error"), "names no cause: {message}");
     assert!(message.contains("reachable"), "gives no hint: {message}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_automatic_reconnect_reports_the_desktop_size_it_came_back_with() {
+    let mut server = start_server();
+    // A relay in front of the server, to cut the connection like a network failure.
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = server.port;
+    server.port = relay.local_addr().unwrap().port();
+    let (cut, mut cuts) = tokio::sync::mpsc::channel::<()>(1);
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = relay.accept().await.unwrap();
+            let mut upstream = tokio::net::TcpStream::connect(("127.0.0.1", target))
+                .await
+                .unwrap();
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+                _ = cuts.recv() => {}
+            }
+        }
+    });
+    let session = connect(&server, Some(server.fingerprint.clone()));
+    let full = Rect::new(0, 0, u32::from(WIDTH), u32::from(HEIGHT));
+    wait_for("the first picture", || {
+        picture_matches(&session, full, pattern)
+    })
+    .await;
+    assert_eq!(session.state().restored_size, None);
+
+    cut.send(()).await.unwrap();
+    wait_for("the lost connection", || !session.status().is_connected()).await;
+    wait_for("the reconnect", || {
+        assert!(!session.status().is_finished(), "{:?}", session.status());
+        session.status().is_connected()
+    })
+    .await;
+    assert_eq!(session.state().restored_size, Some((WIDTH, HEIGHT)));
+}

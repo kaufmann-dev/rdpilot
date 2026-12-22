@@ -13,6 +13,7 @@ use ironrdp_cliprdr::pdu::{
 };
 use ironrdp_core::{IntoOwned as _, impl_as_any};
 use ironrdp_pdu::rdp::capability_sets::BitmapCodecs;
+use ironrdp_pdu::rdp::session_info::ServerAutoReconnect;
 use ironrdp_server::{
     BitmapUpdate, CliprdrServerFactory, ConnectionSource, Credentials, DesktopSize, DisplayContext,
     DisplayUpdate, ExactMatchCredentialValidator, IncomingConnection, KeyboardEvent, MouseEvent,
@@ -324,6 +325,11 @@ pub fn start_server() -> Server {
                 .with_display_handler(display)
                 // Plain bitmaps are lossless, so the picture can be compared exactly.
                 .with_bitmap_codecs(BitmapCodecs(Vec::new()))
+                // Like Windows, lets the client reconnect after a network failure.
+                .with_auto_reconnect_cookie(Some(ServerAutoReconnect {
+                    logon_id: 1,
+                    random_bits: [7; 16],
+                }))
                 .with_cliprdr_factory(Some(Box::new(clipboard_factory)))
                 .with_credential_validator(Some(Arc::new(ExactMatchCredentialValidator::new(
                     Credentials {

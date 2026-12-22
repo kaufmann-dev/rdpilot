@@ -101,6 +101,9 @@ pub struct SessionState {
     pub pointer_version: u64,
     /// Last known cursor position in desktop pixels.
     pub pointer_position: Option<(u16, u16)>,
+    /// The desktop size an automatic reconnect came back with, until the UI takes it. The client
+    /// asks for the size of the first connection again, whatever the window's size is by now.
+    pub restored_size: Option<(u16, u16)>,
 }
 
 impl Default for SessionState {
@@ -110,6 +113,7 @@ impl Default for SessionState {
             pointer: Pointer::Default,
             pointer_version: 0,
             pointer_position: None,
+            restored_size: None,
         }
     }
 }
@@ -449,6 +453,12 @@ fn handle_output(
                     rect,
                 )
             });
+        }
+        RdpOutputEvent::DesktopSize(size) => {
+            let mut state = lock(state);
+            if matches!(state.status, Status::Reconnecting { .. }) {
+                state.restored_size = Some((size.width, size.height));
+            }
         }
         RdpOutputEvent::PointerDefault => set_pointer(state, Pointer::Default),
         RdpOutputEvent::PointerHidden => set_pointer(state, Pointer::Hidden),
