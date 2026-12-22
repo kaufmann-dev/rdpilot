@@ -237,6 +237,18 @@ impl Store {
         Ok(self.read::<ProfilesFile>(PROFILES_FILE)?.profiles)
     }
 
+    /// Changes the saved connections and returns them all. They are read again first, so that what
+    /// another window saved is kept and a damaged file is reported instead of overwritten.
+    pub fn update_profiles(
+        &self,
+        change: impl FnOnce(&mut Vec<Profile>),
+    ) -> Result<Vec<Profile>, ProfileError> {
+        let mut profiles = self.profiles()?;
+        change(&mut profiles);
+        self.save_profiles(&profiles)?;
+        Ok(profiles)
+    }
+
     pub fn save_profiles(&self, profiles: &[Profile]) -> Result<(), ProfileError> {
         self.write(
             PROFILES_FILE,
@@ -314,6 +326,32 @@ mod tests {
         let text = fs::read_to_string(dir.path().join(PROFILES_FILE)).unwrap();
         assert!(text.contains("security = \"tls\""));
         assert!(!text.contains("\npassword"));
+    }
+
+    #[test]
+    fn updating_keeps_what_others_saved_and_damaged_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path());
+        let [first, second] = ["first", "second"].map(|id| Profile {
+            id: id.into(),
+            ..Profile::default()
+        });
+        // Another window saved a connection that this one does not know.
+        store.save_profiles(std::slice::from_ref(&first)).unwrap();
+        let updated = store
+            .update_profiles(|profiles| profiles.push(second.clone()))
+            .unwrap();
+        assert_eq!(updated, vec![first, second.clone()]);
+        assert_eq!(store.profiles().unwrap(), updated);
+
+        let path = dir.path().join(PROFILES_FILE);
+        fs::write(&path, "[[profile]\nid = 1").unwrap();
+        assert!(
+            store
+                .update_profiles(|profiles| profiles.push(second))
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "[[profile]\nid = 1");
     }
 
     #[test]

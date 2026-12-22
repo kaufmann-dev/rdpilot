@@ -235,11 +235,19 @@ impl App {
             || self.confirm_delete.is_some()
     }
 
-    fn save_profiles(&mut self) {
-        if let Some(store) = &self.store
-            && let Err(error) = store.save_profiles(&self.profiles)
+    /// Changes the connections, in the saved file too.
+    fn update_profiles(&mut self, change: impl Fn(&mut Vec<Profile>)) {
+        match self
+            .store
+            .as_ref()
+            .map(|store| store.update_profiles(&change))
         {
-            self.notice = Some(error.to_string());
+            Some(Ok(profiles)) => self.profiles = profiles,
+            Some(Err(error)) => {
+                self.notice = Some(error.to_string());
+                change(&mut self.profiles);
+            }
+            None => change(&mut self.profiles),
         }
     }
 
@@ -815,11 +823,12 @@ impl App {
         {
             self.notice = Some(format!("The password could not be saved: {error}"));
         }
-        match self.profiles.iter_mut().find(|p| p.id == profile.id) {
-            Some(existing) => *existing = profile,
-            None => self.profiles.push(profile),
-        }
-        self.save_profiles();
+        self.update_profiles(
+            |profiles| match profiles.iter_mut().find(|p| p.id == profile.id) {
+                Some(existing) => *existing = profile.clone(),
+                None => profiles.push(profile.clone()),
+            },
+        );
     }
 
     fn password_dialog(&mut self, ctx: &egui::Context) {
@@ -865,10 +874,11 @@ impl App {
         let mut profile = prompt.profile;
         if prompt.remember != profile.remember_password {
             profile.remember_password = prompt.remember;
-            if let Some(existing) = self.profiles.iter_mut().find(|p| p.id == profile.id) {
-                existing.remember_password = prompt.remember;
-            }
-            self.save_profiles();
+            self.update_profiles(|profiles| {
+                if let Some(existing) = profiles.iter_mut().find(|p| p.id == profile.id) {
+                    existing.remember_password = prompt.remember;
+                }
+            });
         }
         if prompt.remember
             && let Err(error) = profile.save_password(&prompt.password)
@@ -901,9 +911,8 @@ impl App {
         match response.clicked {
             Some(1) => {
                 self.confirm_delete = None;
-                let removed = self.profiles.remove(index);
-                removed.forget_password();
-                self.save_profiles();
+                self.profiles[index].forget_password();
+                self.update_profiles(|profiles| profiles.retain(|profile| profile.id != id));
             }
             Some(_) => self.confirm_delete = None,
             None if response.dismissed => self.confirm_delete = None,
