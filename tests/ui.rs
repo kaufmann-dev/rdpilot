@@ -40,6 +40,26 @@ fn start_app(
     (runtime, harness)
 }
 
+/// Sends keyboard input the way eframe does; the harness skips this hook.
+fn press_keys(harness: &mut Harness<'_, App>, events: Vec<Event>) {
+    let ctx = harness.ctx.clone();
+    let mut input = egui::RawInput {
+        events,
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(harness.state_mut(), &ctx, &mut input);
+}
+
+fn key(key: egui::Key, pressed: bool, modifiers: egui::Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed,
+        repeat: false,
+        modifiers,
+    }
+}
+
 /// Saves what the window looks like to `RDPILOT_PICTURES`, if set.
 fn picture(harness: &mut Harness<'_, App>, name: &str) {
     if let Some(folder) = std::env::var_os("RDPILOT_PICTURES") {
@@ -370,4 +390,40 @@ fn agent_setup_shows_how_to_register_the_mcp_server() {
     harness.get_by_label_contains("\"mcpServers\"");
     // Both the server command and the JSON configuration point to it.
     assert_eq!(harness.get_all_by_label_contains("rdpilot-mcp").count(), 2);
+}
+
+#[test]
+fn reconnecting_in_full_screen_can_leave_it_again() {
+    let mut fixture = connect_through_ui(1.0, false);
+    let harness = &mut fixture.harness;
+    let modifiers = egui::Modifiers::CTRL | egui::Modifiers::ALT;
+    press_keys(harness, vec![key(egui::Key::Enter, true, modifiers)]);
+    harness.run_steps(2);
+    harness.state().session().unwrap().disconnect();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while harness.query_by_label("Reconnect").is_none() {
+        assert!(Instant::now() < deadline, "the session never ended");
+        harness.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The card is in its final place.
+    harness.run_steps(3);
+    harness.get_by_label("Reconnect").click();
+    harness.step();
+    while !harness
+        .state()
+        .session()
+        .is_some_and(|session| session.status().is_connected())
+    {
+        assert!(
+            Instant::now() < deadline,
+            "never reconnected: {:?}",
+            harness.state().session().map(|session| session.status())
+        );
+        harness.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    harness.event(Event::PointerMoved(pos2(WINDOW.0 as f32 / 2.0, 2.0)));
+    harness.run_steps(3);
+    harness.get_by_label("Exit full screen");
 }

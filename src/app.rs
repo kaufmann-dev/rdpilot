@@ -285,6 +285,8 @@ impl App {
         password: String,
         accepted: Option<String>,
     ) {
+        // Reconnecting keeps the window as it is.
+        let fullscreen = self.active.as_ref().is_some_and(|active| active.fullscreen);
         if let Some(active) = self.active.take() {
             self.close(active);
         }
@@ -335,7 +337,7 @@ impl App {
             toolbar: None,
             toolbar_width: TOOLBAR_WIDTH,
             overlays: Vec::new(),
-            fullscreen: false,
+            fullscreen,
             last_mouse: None,
         });
     }
