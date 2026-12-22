@@ -43,7 +43,6 @@ pub const AGENT: Color32 = Color32::from_rgb(120, 170, 255);
 
 // Translucent viewport overlay backing.
 pub const OVERLAY_BG: Color32 = Color32::from_rgba_premultiplied(12, 14, 18, 214);
-pub const OVERLAY_CHIP_BG: Color32 = Color32::from_rgba_premultiplied(10, 12, 16, 188);
 pub const OVERLAY_BORDER: Color32 = Color32::from_rgba_premultiplied(54, 60, 72, 190);
 
 // Spacing and corner radii.

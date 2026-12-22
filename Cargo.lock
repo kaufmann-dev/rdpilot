@@ -5155,7 +5155,6 @@ dependencies = [
  "ironrdp-client",
  "ironrdp-cliprdr",
  "ironrdp-cliprdr-native",
- "ironrdp-connector",
  "ironrdp-core",
  "ironrdp-graphics",
  "ironrdp-pdu",
