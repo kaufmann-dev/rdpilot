@@ -17,7 +17,7 @@ use crate::control::{self, endpoint::Endpoint};
 use crate::display::{DesktopLayout, MAX_SIDE, MIN_SIDE, ResizeDebouncer, snap_to_pixel};
 use crate::drive;
 use crate::input::{self, HeldKeys, MouseButton, WheelAccumulator};
-use crate::keymap::{Combination, Layout as KeyboardLayout};
+use crate::keymap::{Combination, Layout as KeyboardLayout, sc};
 use crate::mcp::parse_size;
 use crate::profile::{Profile, Security, Store, format_fingerprint};
 use crate::render::DesktopTexture;
@@ -1852,92 +1852,120 @@ impl eframe::App for App {
         let overlays = std::mem::take(&mut active.overlays);
         let over_overlay = |pos: Pos2| overlays.iter().any(|rect| rect.contains(pos));
 
-        raw_input.events.retain(|event| match event {
-            Event::Key {
-                key,
-                physical_key,
-                pressed,
-                modifiers,
-                ..
-            } => {
-                if typing_locally {
-                    return true;
-                }
-                if *pressed && *key == Key::Enter && modifiers.ctrl && modifiers.alt {
-                    toggle_fullscreen = true;
-                    return false;
-                }
-                if let Some(scancode) = input::scancode(physical_key.unwrap_or(*key))
-                    && (!*pressed || !agent_busy)
-                {
-                    events.extend(active.keys.key(scancode, *pressed));
-                }
-                false
-            }
-            Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut | Event::Ime(_) => {
-                typing_locally
-            }
-            Event::PointerMoved(pos) => {
-                if !agent_busy
-                    && !over_overlay(*pos)
-                    && let Some((x, y)) = surface.desktop_position(*pos).or_else(|| {
-                        // Keep following a drag that leaves the desktop.
-                        (!active.buttons.is_empty()).then(|| surface.clamped(*pos))
-                    })
-                {
-                    events.push(input::mouse_move(x, y));
-                    active.last_mouse = Some((x, y));
-                    active.session.set_pointer_position(x, y);
-                }
-                true
-            }
-            Event::PointerButton {
-                pos,
-                button,
-                pressed,
-                ..
-            } => {
-                let button = MouseButton::from_egui(*button);
-                if *pressed {
-                    if agent_busy || over_overlay(*pos) {
+        let us_layout = KeyboardLayout::from_lcid(active.session.profile.keyboard_layout)
+            == (KeyboardLayout::UsEnglish, true);
+        let mut numpad = (0..raw_input.events.len())
+            .map(|index| input::numpad_operator(&raw_input.events, index, us_layout))
+            .collect::<Vec<_>>()
+            .into_iter();
+
+        raw_input.events.retain(|event| {
+            let numpad = numpad.next().flatten();
+            match event {
+                Event::Key {
+                    key,
+                    physical_key,
+                    pressed,
+                    modifiers,
+                    ..
+                } => {
+                    if typing_locally {
                         return true;
                     }
-                    let Some((x, y)) = surface.desktop_position(*pos) else {
-                        return true;
-                    };
-                    active.buttons.push(button);
-                    active.last_mouse = Some((x, y));
-                    events.push(input::mouse_button(button, true, x, y));
+                    if *pressed && *key == Key::Enter && modifiers.ctrl && modifiers.alt {
+                        toggle_fullscreen = true;
+                        return false;
+                    }
+                    let main = input::scancode(input::pressed_key(*key, *physical_key));
+                    if !*pressed {
+                        // Without text, a release does not tell / and - of the numpad from the main
+                        // keys, but only the pressed one is held.
+                        for (twin, operator) in [
+                            (sc::SLASH, sc::NUMPAD_DIVIDE),
+                            (sc::MINUS, sc::NUMPAD_SUBTRACT),
+                        ] {
+                            if main == Some(twin) {
+                                events.extend(active.keys.key(operator, false));
+                            }
+                        }
+                    }
+                    if let Some(scancode) = numpad.or(main)
+                        && (!*pressed || !agent_busy)
+                    {
+                        events.extend(active.keys.key(scancode, *pressed));
+                    }
                     false
-                } else if let Some(index) = active.buttons.iter().position(|held| *held == button) {
-                    active.buttons.remove(index);
-                    let (x, y) = surface.clamped(*pos);
-                    events.push(input::mouse_button(button, false, x, y));
-                    false
-                } else {
+                }
+                Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut | Event::Ime(_) => {
+                    if let Some(operator) = numpad.filter(|_| !typing_locally && !agent_busy) {
+                        events.extend(operator.tap_events());
+                    }
+                    typing_locally
+                }
+                Event::PointerMoved(pos) => {
+                    if !agent_busy
+                        && !over_overlay(*pos)
+                        && let Some((x, y)) = surface.desktop_position(*pos).or_else(|| {
+                            // Keep following a drag that leaves the desktop.
+                            (!active.buttons.is_empty()).then(|| surface.clamped(*pos))
+                        })
+                    {
+                        events.push(input::mouse_move(x, y));
+                        active.last_mouse = Some((x, y));
+                        active.session.set_pointer_position(x, y);
+                    }
                     true
                 }
+                Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } => {
+                    let button = MouseButton::from_egui(*button);
+                    if *pressed {
+                        if agent_busy || over_overlay(*pos) {
+                            return true;
+                        }
+                        let Some((x, y)) = surface.desktop_position(*pos) else {
+                            return true;
+                        };
+                        active.buttons.push(button);
+                        active.last_mouse = Some((x, y));
+                        events.push(input::mouse_button(button, true, x, y));
+                        false
+                    } else if let Some(index) =
+                        active.buttons.iter().position(|held| *held == button)
+                    {
+                        active.buttons.remove(index);
+                        let (x, y) = surface.clamped(*pos);
+                        events.push(input::mouse_button(button, false, x, y));
+                        false
+                    } else {
+                        true
+                    }
+                }
+                Event::MouseWheel { unit, delta, .. } => {
+                    if agent_busy {
+                        return false;
+                    }
+                    let Some((x, y)) = active.last_mouse.filter(|_| {
+                        ctx.pointer_hover_pos()
+                            .is_some_and(|pos| surface.rect.contains(pos) && !over_overlay(pos))
+                    }) else {
+                        return true;
+                    };
+                    let (vertical, horizontal) = active.wheel.feed(*unit, *delta);
+                    if vertical != 0 {
+                        events.extend(input::wheel(vertical, false, x, y));
+                    }
+                    if horizontal != 0 {
+                        events.extend(input::wheel(horizontal, true, x, y));
+                    }
+                    false
+                }
+                _ => true,
             }
-            Event::MouseWheel { unit, delta, .. } => {
-                if agent_busy {
-                    return false;
-                }
-                let Some((x, y)) = active.last_mouse.filter(|_| {
-                    ctx.pointer_hover_pos()
-                        .is_some_and(|pos| surface.rect.contains(pos) && !over_overlay(pos))
-                }) else {
-                    return true;
-                };
-                let (vertical, horizontal) = active.wheel.feed(*unit, *delta);
-                if vertical != 0 {
-                    events.extend(input::wheel(vertical, false, x, y));
-                }
-                if horizontal != 0 {
-                    events.extend(input::wheel(horizontal, true, x, y));
-                }
-                false
-            }
-            _ => true,
         });
         active.overlays = overlays;
         if toggle_fullscreen {

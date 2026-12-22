@@ -6,9 +6,10 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{HEIGHT, WIDTH, pattern, profile, start_server};
+use common::{HEIGHT, Input, Server, WIDTH, pattern, profile, start_server};
 use egui::{Event, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
+use ironrdp_server::KeyboardEvent;
 use rdpilot::app::App;
 use rdpilot::profile::{Profile, Store};
 
@@ -17,6 +18,7 @@ use rdpilot::profile::{Profile, Store};
 const WINDOW: (u32, u32) = (900, 600);
 
 struct Fixture {
+    server: Server,
     _runtime: tokio::runtime::Runtime,
     _settings: tempfile::TempDir,
     harness: Harness<'static, App>,
@@ -123,9 +125,8 @@ fn connect_through_ui(pixels_per_point: f32, fixed_size: bool) -> Fixture {
         std::thread::sleep(Duration::from_millis(20));
     }
     harness.run_steps(3);
-    // The server keeps running on its own thread until the process ends.
-    std::mem::forget(server);
     Fixture {
+        server,
         _runtime: runtime,
         _settings: settings,
         harness,
@@ -426,4 +427,58 @@ fn reconnecting_in_full_screen_can_leave_it_again() {
     harness.event(Event::PointerMoved(pos2(WINDOW.0 as f32 / 2.0, 2.0)));
     harness.run_steps(3);
     harness.get_by_label("Exit full screen");
+}
+
+#[test]
+fn numpad_operators_type_their_character_on_a_german_remote() {
+    let mut fixture = connect_through_ui(1.0, false);
+    // As egui reports the numpad's 1 / - + *.
+    let key = |name, pressed| key(name, pressed, egui::Modifiers::NONE);
+    press_keys(
+        &mut fixture.harness,
+        vec![
+            key(egui::Key::Num1, true),
+            Event::Text("1".into()),
+            key(egui::Key::Num1, false),
+            key(egui::Key::Slash, true),
+            Event::Text("/".into()),
+            key(egui::Key::Slash, false),
+            key(egui::Key::Minus, true),
+            Event::Text("-".into()),
+            key(egui::Key::Minus, false),
+            key(egui::Key::Plus, true),
+            Event::Text("+".into()),
+            key(egui::Key::Plus, false),
+            Event::Text("*".into()),
+        ],
+    );
+    let expected = [
+        (0x02, false),
+        (0x35, true),
+        (0x4A, false),
+        (0x4E, false),
+        (0x37, false),
+    ];
+    let mut keys = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while keys.len() < 2 * expected.len() {
+        assert!(Instant::now() < deadline, "only {keys:?} arrived");
+        while let Ok(event) = fixture.server.input.try_recv() {
+            match event {
+                Input::Keyboard(KeyboardEvent::Pressed { code, extended, .. }) => {
+                    keys.push((code, extended, true));
+                }
+                Input::Keyboard(KeyboardEvent::Released { code, extended, .. }) => {
+                    keys.push((code, extended, false));
+                }
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let expected: Vec<_> = expected
+        .into_iter()
+        .flat_map(|(code, extended)| [(code, extended, true), (code, extended, false)])
+        .collect();
+    assert_eq!(keys, expected);
 }

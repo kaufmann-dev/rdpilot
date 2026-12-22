@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use egui::Key;
+use egui::{Event, Key};
 use ironrdp_pdu::input::MousePdu;
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
 use ironrdp_pdu::input::mouse::PointerFlags;
@@ -125,6 +125,61 @@ pub fn scancode(key: Key) -> Option<Scancode> {
         _ => return None,
     };
     Some(code)
+}
+
+/// The key to send for a key event: its position, but with Num Lock off what the numpad's digit
+/// keys do instead.
+pub fn pressed_key(key: Key, physical: Option<Key>) -> Key {
+    use Key::*;
+    match physical {
+        Some(Num0 | Num1 | Num2 | Num3 | Num4 | Num5 | Num6 | Num7 | Num8 | Num9)
+            if matches!(
+                key,
+                Insert
+                    | Home
+                    | End
+                    | PageUp
+                    | PageDown
+                    | ArrowUp
+                    | ArrowDown
+                    | ArrowLeft
+                    | ArrowRight
+            ) =>
+        {
+            key
+        }
+        Some(physical) => physical,
+        None => key,
+    }
+}
+
+/// The numpad operator that the event at `index` presses. egui reports these keys as the main
+/// keys that type the same character on a US keyboard, or for `*` as text only. Other layouts
+/// have something else in these positions, so there the typed text tells them apart. With
+/// `us_layout`, the remote keyboard is a US one and the main keys are right.
+pub fn numpad_operator(events: &[Event], index: usize, us_layout: bool) -> Option<Scancode> {
+    match &events[index] {
+        Event::Key {
+            physical_key: Some(Key::Plus),
+            ..
+        } => Some(sc::NUMPAD_ADD),
+        Event::Key {
+            physical_key: Some(physical),
+            pressed: true,
+            ..
+        } if !us_layout => match (physical, events.get(index + 1)) {
+            (Key::Slash, Some(Event::Text(text))) if text == "/" => Some(sc::NUMPAD_DIVIDE),
+            (Key::Minus, Some(Event::Text(text))) if text == "-" => Some(sc::NUMPAD_SUBTRACT),
+            _ => None,
+        },
+        Event::Text(text) if text == "*" => {
+            let after_key = index
+                .checked_sub(1)
+                .is_some_and(|before| matches!(events[before], Event::Key { pressed: true, .. }));
+            (!after_key).then_some(sc::NUMPAD_MULTIPLY)
+        }
+        _ => None,
+    }
 }
 
 /// Keys currently held on the remote side, so they can all be released at once.
@@ -308,6 +363,53 @@ mod tests {
         assert_eq!(scancode(Key::ArrowLeft), Some(Scancode::extended(0x4B)));
         assert_eq!(scancode(Key::F12), Some(Scancode::new(0x58)));
         assert_eq!(scancode(Key::Copy), None);
+    }
+
+    #[test]
+    fn numpad_operators_are_told_from_the_main_keys() {
+        let press = |key, physical| Event::Key {
+            key,
+            physical_key: Some(physical),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let text = |text: &str| Event::Text(text.to_owned());
+        let operator = |events: &[Event], us| numpad_operator(events, 0, us);
+
+        let minus = [press(Key::Minus, Key::Minus), text("-")];
+        assert_eq!(operator(&minus, false), Some(sc::NUMPAD_SUBTRACT));
+        assert_eq!(operator(&minus, true), None);
+        let divide = [press(Key::Slash, Key::Slash), text("/")];
+        assert_eq!(operator(&divide, false), Some(sc::NUMPAD_DIVIDE));
+        assert_eq!(operator(&divide, true), None);
+        let add = [press(Key::Plus, Key::Plus), text("+")];
+        assert_eq!(operator(&add, true), Some(sc::NUMPAD_ADD));
+        assert_eq!(operator(&[text("*")], true), Some(sc::NUMPAD_MULTIPLY));
+
+        // The main keys of a German keyboard: ß, - and Shift+- (_), and Shift++ (*).
+        for (key, physical, typed) in [
+            (Key::Minus, Key::Minus, "ß"),
+            (Key::Minus, Key::Slash, "-"),
+            (Key::Slash, Key::Slash, "_"),
+            (Key::CloseBracket, Key::CloseBracket, "*"),
+        ] {
+            let events = [press(key, physical), text(typed)];
+            assert_eq!(numpad_operator(&events, 0, false), None, "{typed}");
+            assert_eq!(numpad_operator(&events, 1, false), None, "{typed}");
+        }
+    }
+
+    #[test]
+    fn numpad_digits_navigate_without_num_lock() {
+        assert_eq!(pressed_key(Key::ArrowUp, Some(Key::Num8)), Key::ArrowUp);
+        assert_eq!(pressed_key(Key::Num8, Some(Key::Num8)), Key::Num8);
+        // The main row of a French keyboard.
+        assert_eq!(
+            pressed_key(Key::Exclamationmark, Some(Key::Num8)),
+            Key::Num8
+        );
+        assert_eq!(pressed_key(Key::Z, Some(Key::Y)), Key::Y);
     }
 
     #[test]
