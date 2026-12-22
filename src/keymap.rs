@@ -378,6 +378,7 @@ fn swiss_symbol(ch: char) -> Option<CharKey> {
         'ü' => plain(sc::BRACKET_LEFT),
         'ö' => plain(sc::SEMICOLON),
         'ä' => plain(sc::QUOTE),
+        '!' => plain(sc::BRACKET_RIGHT).shift(true),
         '$' => plain(sc::BACKSLASH),
         '£' => plain(sc::BACKSLASH).shift(true),
         '§' => plain(sc::BACKQUOTE),
@@ -754,6 +755,10 @@ mod tests {
         assert_eq!(
             keys("+", Layout::UsEnglish),
             vec![sc::SHIFT_LEFT, sc::EQUAL]
+        );
+        assert_eq!(
+            keys("!", Layout::SwissGerman),
+            vec![sc::SHIFT_LEFT, sc::BRACKET_RIGHT]
         );
     }
 
