@@ -926,7 +926,10 @@ impl App {
         if !self.show_agent_setup {
             return;
         }
-        let command = bridge_path().display().to_string();
+        let bridge = bridge_path();
+        // An AppImage runs from a folder that exists only while it is open.
+        let temporary = std::env::var_os("APPDIR").is_some_and(|dir| bridge.starts_with(dir));
+        let command = bridge.display().to_string();
         let config = serde_json::to_string_pretty(&serde_json::json!({
             "mcpServers": { "rdpilot": { "command": command } }
         }))
@@ -967,6 +970,15 @@ impl App {
                         &format!("The agent cannot reach RDPilot: {error}"),
                     ),
                 };
+                if temporary {
+                    ui.add_space(theme::SPACING);
+                    let warning = "The path below changes whenever the AppImage starts. Install the .deb or .rpm \
+                                   package to let an agent control RDPilot.";
+                    ui.add(
+                        egui::Label::new(RichText::new(warning).color(theme::WARNING).size(12.5))
+                            .wrap(),
+                    );
+                }
                 ui.add_space(theme::SPACING_LG);
                 let mut copy = None;
                 ui.label(RichText::new("Server command").size(12.5).strong());

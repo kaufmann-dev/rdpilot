@@ -391,6 +391,7 @@ fn agent_setup_shows_how_to_register_the_mcp_server() {
     harness.get_by_label_contains("\"mcpServers\"");
     // Both the server command and the JSON configuration point to it.
     assert_eq!(harness.get_all_by_label_contains("rdpilot-mcp").count(), 2);
+    picture(&mut harness, "agent-setup.png");
 }
 
 #[test]
