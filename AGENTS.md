@@ -22,4 +22,5 @@ cargo test --locked
    `packaging/third-party-licenses.txt`. When dependencies change, regenerate that file with the command at its top.
 2. Commit as `chore(release): X.Y.Z`, push `main`, then push the tag `vX.Y.Z`.
 3. CI fails if the tag doesn't match `Cargo.toml`. For a tag, the `release` job publishes the installers to the GitHub
-   release.
+   release. If GitHub has no free Mac runner, the release goes out without the `.dmg`; rerun the failed jobs of that
+   run later to add it.
